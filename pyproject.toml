@@ -16,10 +16,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Raft consensus needs the gRPC transport (the generated stubs are committed).
+raft = [
+  "grpcio>=1.62,<2.0",
+  "protobuf>=4.25,<6",
+]
 dev = [
   "httpx>=0.27,<1.0",
   "pytest>=8.2,<9.0",
-  "ruff>=0.5,<1.0",
+  # Pinned to the version family the codebase is formatted for.
+  "ruff>=0.5,<0.6",
+  "grpcio>=1.62,<2.0",
+  "protobuf>=4.25,<6",
+  # Only needed to regenerate agent/raft/raft_pb2*.py from proto/raft.proto.
+  "grpcio-tools>=1.62,<1.63",
 ]
 
 [tool.setuptools.packages.find]
@@ -31,4 +41,9 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint.per-file-ignores]
+# protoc output is generated, not hand-written.
+"agent/raft/raft_pb2.py" = ["E501", "E712"]
+"agent/raft/raft_pb2_grpc.py" = ["E501"]
 

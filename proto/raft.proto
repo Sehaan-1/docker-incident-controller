@@ -1,0 +1,85 @@
+// Raft consensus protocol for the Docker Incident Controller.
+//
+// Wire format for the two RPCs a Raft cluster needs:
+//   * RequestVote    — candidate -> voter, used during leader election.
+//   * AppendEntries  — leader -> follower, used for heartbeats and log
+//                      replication (and therefore commit index propagation).
+//
+// Only the elected leader is allowed to drive the remediation pipeline, so the
+// RPCs also carry the term that doubles as the fencing epoch for remediation
+// actions (see agent/raft/fencing.py).
+syntax = "proto3";
+
+package raft;
+
+option java_multiple_files = true;
+
+// A single replicated log entry.
+message LogEntry {
+  // Leader term in which the entry was created.
+  uint64 term = 1;
+  // 1-based position in the replicated log.
+  uint64 index = 2;
+  // Opaque command payload. Empty (or absent) for leader no-op entries.
+  bytes command = 3;
+}
+
+// ---------------------------------------------------------------------------
+// RequestVote
+// ---------------------------------------------------------------------------
+
+message RequestVoteRequest {
+  // Candidate's term; the receiver adopts it when it is higher.
+  uint64 term = 1;
+  // Node id requesting the vote.
+  string candidate_id = 2;
+  // Index/term of the candidate's last log entry, used for the election
+  // restriction check (a candidate may not be behind the voter).
+  uint64 last_log_index = 3;
+  uint64 last_log_term = 4;
+}
+
+message RequestVoteResponse {
+  // Receiver's current term so the candidate can step down if stale.
+  uint64 term = 1;
+  bool vote_granted = 2;
+  // Node id that produced the response (useful for auditing/debugging).
+  string voter_id = 3;
+}
+
+// ---------------------------------------------------------------------------
+// AppendEntries
+// ---------------------------------------------------------------------------
+
+message AppendEntriesRequest {
+  // Leader's term; followers adopt it and reject anything lower.
+  uint64 term = 1;
+  // Node id of the sending leader (heartbeats without log entries are valid).
+  string leader_id = 2;
+  // Log matcher: the index/term of the entry immediately preceding `entries`.
+  uint64 prev_log_index = 3;
+  uint64 prev_log_term = 4;
+  // Entries to append (empty for a pure heartbeat).
+  repeated LogEntry entries = 5;
+  // Leader's known commit index, used to advance the follower's commit index.
+  uint64 leader_commit = 6;
+}
+
+message AppendEntriesResponse {
+  // Follower's current term so a stale leader can step down.
+  uint64 term = 1;
+  bool success = 2;
+  // Highest log index known to match on the follower (for commit tracking).
+  uint64 match_index = 3;
+  // Node id that produced the response.
+  string follower_id = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+service RaftService {
+  rpc RequestVote(RequestVoteRequest) returns (RequestVoteResponse);
+  rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+}
