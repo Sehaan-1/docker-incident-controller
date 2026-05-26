@@ -154,12 +154,42 @@ class SQLiteStore:
                 finished_at TEXT,
                 result_json TEXT,
                 error_json TEXT,
+                -- Raft fencing token: (term, log index) of the leadership
+                -- epoch that authorised the action.
+                fencing_term INTEGER,
+                fencing_index INTEGER,
                 FOREIGN KEY (incident_id) REFERENCES incidents(id),
                 FOREIGN KEY (plan_id) REFERENCES plans(id)
             );
 
             CREATE INDEX IF NOT EXISTS idx_actions_incident_id
             ON actions(incident_id);
+
+            -- Monotonic high-water mark for remediation fencing tokens.  A
+            -- stale, partitioned leader's token compares lower than the row
+            -- and its write is rejected.
+            CREATE TABLE IF NOT EXISTS fencing_watermark (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                term INTEGER NOT NULL,
+                log_index INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        self._migrate_schema(conn)
+
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        """Bring databases created by earlier phases up to date."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(actions)")}
+        if "fencing_term" not in columns:
+            conn.execute("ALTER TABLE actions ADD COLUMN fencing_term INTEGER")
+        if "fencing_index" not in columns:
+            conn.execute("ALTER TABLE actions ADD COLUMN fencing_index INTEGER")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_actions_fencing_token
+            ON actions(fencing_term, fencing_index)
+            WHERE fencing_term IS NOT NULL
             """
         )
 
@@ -492,6 +522,8 @@ class SQLiteStore:
         tool: str,
         params_json: dict[str, Any],
         plan_id: int | None = None,
+        fencing_term: int | None = None,
+        fencing_index: int | None = None,
     ) -> ActionRecord:
         now = encode_dt(utc_now())
         with self.connection() as conn:
@@ -499,14 +531,67 @@ class SQLiteStore:
                 """
                 INSERT INTO actions (
                     incident_id, plan_id, step_index, tool, params_json,
-                    status, started_at
+                    status, started_at, fencing_term, fencing_index
                 )
-                VALUES (?, ?, ?, ?, ?, 'STARTED', ?)
+                VALUES (?, ?, ?, ?, ?, 'STARTED', ?, ?, ?)
                 """,
-                (incident_id, plan_id, step_index, tool, encode_json(params_json), now),
+                (
+                    incident_id,
+                    plan_id,
+                    step_index,
+                    tool,
+                    encode_json(params_json),
+                    now,
+                    fencing_term,
+                    fencing_index,
+                ),
             )
             row_id = cursor.lastrowid
         return self._get_action(row_id)
+
+    # ------------------------------------------------------------------
+    # Remediation fencing
+    # ------------------------------------------------------------------
+    def advance_fencing_watermark(self, term: int, log_index: int) -> bool:
+        """Atomically raise the fencing watermark to ``(term, log_index)``.
+
+        Returns True when the token is current or newer than the stored
+        watermark.  Returns False when a newer leader already acted, i.e. the
+        caller is a stale leader and must not remediate.
+        """
+        now = encode_dt(utc_now())
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO fencing_watermark (id, term, log_index, updated_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    term = excluded.term,
+                    log_index = excluded.log_index,
+                    updated_at = excluded.updated_at
+                WHERE fencing_watermark.term < excluded.term
+                   OR (fencing_watermark.term = excluded.term
+                       AND fencing_watermark.log_index <= excluded.log_index)
+                """,
+                (term, log_index, now),
+            )
+            row = conn.execute(
+                "SELECT term, log_index FROM fencing_watermark WHERE id = 1"
+            ).fetchone()
+        if row is None:  # pragma: no cover - insert above always succeeds
+            return False
+        # The upsert only moves the watermark forward, so the row equals the
+        # incoming token exactly when the close was accepted.
+        return (row["term"], row["log_index"]) == (term, log_index)
+
+    def get_fencing_watermark(self) -> tuple[int, int] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT term, log_index FROM fencing_watermark WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return None
+        return (row["term"], row["log_index"])
 
     def finish_action(
         self,
@@ -590,4 +675,6 @@ class SQLiteStore:
             finished_at=decode_dt(row["finished_at"]),
             result_json=decode_json(row["result_json"]),
             error_json=decode_json(row["error_json"]),
+            fencing_term=row["fencing_term"],
+            fencing_index=row["fencing_index"],
         )

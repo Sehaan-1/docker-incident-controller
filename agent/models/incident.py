@@ -74,3 +74,14 @@ class ActionRecord(BaseModel):
     finished_at: datetime | None = None
     result_json: dict[str, Any] | None = None
     error_json: dict[str, Any] | None = None
+    # Raft fencing token: term + log index of the leadership epoch that
+    # authorised this action. None only for rows written before fencing existed.
+    fencing_term: int | None = None
+    fencing_index: int | None = None
+
+    @property
+    def fencing_token(self) -> tuple[int, int] | None:
+        """Return ``(term, log_index)`` when the action was fenced."""
+        if self.fencing_term is None or self.fencing_index is None:
+            return None
+        return (self.fencing_term, self.fencing_index)

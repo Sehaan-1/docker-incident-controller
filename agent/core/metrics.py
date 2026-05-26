@@ -17,3 +17,9 @@ ACTION_EXECUTED_COUNT = Counter(
 WORKER_PASS_COUNT = Counter(
     "worker_pass_total", "Total number of worker polling passes", ["status"]
 )
+
+REMEDIATION_FENCED_OUT_COUNT = Counter(
+    "remediation_fenced_out_total",
+    "Total number of remediation actions rejected by the Raft fencing authority",
+    ["reason"],
+)
