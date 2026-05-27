@@ -11,6 +11,7 @@ from agent.models.plan import Plan
 from agent.models.state_machine import IncidentStateMachine
 from agent.observer.observer import DockerClient, HealthClient, observe_once
 from agent.planner.registry import PlannerRegistry
+from agent.raft.leadership import AlwaysLeader, LeadershipGate, RemediationFence
 from agent.storage.sqlite_store import OptimisticLockError, SQLiteStore
 from agent.core.metrics import INCIDENT_CREATED_COUNT, INCIDENT_RETRY_COUNT, WORKER_PASS_COUNT
 
@@ -27,6 +28,9 @@ class RemediationOrchestrator:
         planner_registry: PlannerRegistry,
         health_url: str,
         label_filters: list[str],
+        *,
+        leadership: LeadershipGate | None = None,
+        fence: RemediationFence | None = None,
     ):
         self.docker_client = observer_docker_client
         self.health_client = observer_health_client
@@ -34,8 +38,20 @@ class RemediationOrchestrator:
         self.planner_registry = planner_registry
         self.health_url = health_url
         self.label_filters = label_filters
+        # Only the elected Raft leader runs the pipeline.  Without a cluster the
+        # gate is always open, preserving single-node behaviour.
+        self.leadership: LeadershipGate = leadership or AlwaysLeader()
+        self.fence = fence
+
+    def is_leader(self) -> bool:
+        """True when this process may observe, plan and remediate."""
+        return self.leadership.is_leader()
 
     def run_pass(self) -> list[IncidentRecord]:
+        if not self.is_leader():
+            logger.debug("Skipping observation pass: node is not the Raft leader")
+            return []
+
         # 1. Observe
         bundle = observe_once(
             datetime.now(UTC),
@@ -67,6 +83,10 @@ class RemediationOrchestrator:
         return created
 
     def process_ready_incidents(self) -> list[IncidentRecord]:
+        if not self.is_leader():
+            logger.debug("Skipping incident processing: node is not the Raft leader")
+            return []
+
         processed: list[IncidentRecord] = []
         for incident in self.store.list_incidents_by_statuses(IncidentStateMachine.actionable_statuses()):
             if incident.status == IncidentStatus.FAILED:
@@ -204,7 +224,7 @@ class RemediationOrchestrator:
             )
             return needs_human
         plan = Plan.model_validate(plan_record.plan_json)
-        return execute_plan(self.store, incident, plan_record.id, plan)
+        return execute_plan(self.store, incident, plan_record.id, plan, fence=self.fence)
 
     def run_polling_loop(self, stop_event: Event, poll_interval_s: float) -> None:
         logger.info(
@@ -212,7 +232,26 @@ class RemediationOrchestrator:
             self.health_url,
             poll_interval_s,
         )
+        node_id = getattr(getattr(self.leadership, "node", None), "node_id", None)
+        leader_view: bool | None = None
         while not stop_event.is_set():
+            if not self.is_leader():
+                if leader_view is not False:
+                    leader_view = False
+                    logger.info(
+                        "RAFT_FOLLOWER node_id=%s is not the leader; remediation pipeline paused",
+                        node_id,
+                    )
+                WORKER_PASS_COUNT.labels(status="not_leader").inc()
+                stop_event.wait(poll_interval_s)
+                continue
+
+            if leader_view is not True:
+                leader_view = True
+                logger.warning(
+                    "RAFT_LEADER_ACTIVE node_id=%s acquired the remediation pipeline",
+                    node_id,
+                )
             try:
                 self.run_pass()
                 self.process_ready_incidents()

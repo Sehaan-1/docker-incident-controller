@@ -13,6 +13,8 @@ from agent.observer.health import UrllibHealthClient
 from agent.observer.observer import DockerClient, HealthClient
 from agent.storage.sqlite_store import SQLiteStore
 from agent.pipeline.orchestrator import RemediationOrchestrator
+from agent.raft.fencing import SQLiteFencingAuthority
+from agent.raft.leadership import LeadershipGate, LocalFencingFence, RemediationFence
 from agent.planner.registry import PlannerRegistry
 from agent.planner.strategies.nginx import NginxConfigErrorPlanner
 from agent.planner.strategies.app_crash import AppCrashLoopPlanner
@@ -41,6 +43,9 @@ def build_orchestrator(
     docker_client: DockerClient | None = None,
     health_client: HealthClient | None = None,
     health_url: str | None = None,
+    *,
+    leadership: LeadershipGate | None = None,
+    fence: RemediationFence | None = None,
 ) -> RemediationOrchestrator:
     registry = PlannerRegistry()
     registry.register(RetryAwarePlanner(NginxConfigErrorPlanner()))
@@ -53,6 +58,10 @@ def build_orchestrator(
         planner_registry=registry,
         health_url=health_url or default_health_url(),
         label_filters=default_label_filters(),
+        leadership=leadership,
+        # Even without a Raft cluster every action carries a fencing token, so
+        # the executor path (and its audit trail) stays identical.
+        fence=fence or LocalFencingFence(SQLiteFencingAuthority(store)),
     )
 
 def recover_startup_state(store: SQLiteStore) -> None:
@@ -107,6 +116,64 @@ def run_polling_loop(
     
     orchestrator.run_polling_loop(stop_event, poll_interval_s)
 
+def run_raft_loop(
+    store: SQLiteStore,
+    *,
+    stop_event: Event | None = None,
+    docker_client: DockerClient | None = None,
+    health_client: HealthClient | None = None,
+    poll_interval_s: float | None = None,
+    health_url: str | None = None,
+    settings: object | None = None,
+) -> None:
+    """Run the replication loop: a Raft node plus the leader-only pipeline.
+
+    Requires ``RAFT_NODE_ID`` and ``RAFT_PEERS``; the agent server available on
+    every replica answers API reads, but only the elected leader mutates
+    incidents or executes remediation plans.
+    """
+    # Imported lazily so the optional gRPC dependency is only needed in raft mode.
+    from agent.raft.runtime import RaftRuntime, RaftSettings, build_runtime_from_env
+
+    if settings is not None:
+        if not isinstance(settings, RaftSettings):
+            raise TypeError("settings must be a RaftSettings instance")
+        runtime = RaftRuntime.build(settings, store)
+    else:
+        runtime = build_runtime_from_env(store)
+    if runtime is None:
+        raise RuntimeError(
+            "Raft mode requires RAFT_NODE_ID and RAFT_PEERS environment variables"
+        )
+
+    store.initialize()
+
+    # In a replicated deployment every replica sees the same database, so
+    # startup recovery must not run unconditionally: a follower booting would
+    # otherwise mark the live leader's IN_PROGRESS incidents as NEEDS_HUMAN.
+    # Instead it runs once whenever this node *becomes* leader, which is also
+    # exactly when a previous leader's half-finished work becomes stale.
+    def _recover_on_leadership(node, is_leader: bool, token) -> None:
+        if is_leader:
+            recover_startup_state(store)
+
+    runtime.node.add_leadership_listener(_recover_on_leadership)
+
+    orchestrator = build_orchestrator(
+        store,
+        docker_client,
+        health_client,
+        health_url,
+        leadership=runtime.gate,
+        fence=runtime.fence,
+    )
+    runtime.run(
+        orchestrator,
+        stop_event or Event(),
+        poll_interval_s or default_poll_interval_s(),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Docker Incident Controller worker")
     parser.add_argument(
@@ -117,7 +184,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--loop",
         action="store_true",
-        help="Run the Phase C polling worker loop.",
+        help="Run the polling worker loop (single-node).",
+    )
+    parser.add_argument(
+        "--raft",
+        action="store_true",
+        help="Run the Raft-replicated loop; only the elected leader remediates.",
     )
     return parser
 
@@ -126,12 +198,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.once == args.loop:
-        parser.error("choose exactly one of --once or --loop")
+    if sum(bool(flag) for flag in (args.once, args.loop, args.raft)) != 1:
+        parser.error("choose exactly one of --once, --loop or --raft")
 
     if args.once:
         result = run_once(SQLiteStore.from_env())
         print(json.dumps(result, sort_keys=True))
+        return 0
+
+    if args.raft:
+        from agent.raft.env import raft_enabled
+
+        if not raft_enabled():
+            parser.error("--raft requires RAFT_NODE_ID and RAFT_PEERS")
+        run_raft_loop(SQLiteStore.from_env())
         return 0
 
     run_polling_loop(SQLiteStore.from_env())

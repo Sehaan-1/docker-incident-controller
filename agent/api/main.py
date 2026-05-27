@@ -9,6 +9,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from prometheus_client import make_asgi_app
 
 from agent.models.incident import ActionRecord, IncidentRecord, IncidentStatus, ObservationRecord
+from agent.raft.env import raft_enabled
 from agent.storage.sqlite_store import SQLiteStore
 
 logger = logging.getLogger("agent.api")
@@ -18,12 +19,17 @@ logger = logging.getLogger("agent.api")
 async def lifespan(app: FastAPI):
     store = SQLiteStore.from_env()
     store.initialize()
-    recovered = store.mark_in_progress_needs_human()
-    if recovered:
-        logger.error(
-            "Recovered %s incident(s) left IN_PROGRESS; marked NEEDS_HUMAN",
-            recovered,
-        )
+    if raft_enabled():
+        # A follower must never mutate shared incident state; the elected leader
+        # performs recovery when it takes over (see agent.core.worker).
+        logger.info("Raft mode enabled: skipping per-process startup recovery")
+    else:
+        recovered = store.mark_in_progress_needs_human()
+        if recovered:
+            logger.error(
+                "Recovered %s incident(s) left IN_PROGRESS; marked NEEDS_HUMAN",
+                recovered,
+            )
     app.state.store = store
     yield
 
