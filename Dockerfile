@@ -8,7 +8,7 @@ WORKDIR /workspace
 COPY pyproject.toml ./
 COPY agent ./agent
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir ".[raft]"
 
 EXPOSE 8000
 

@@ -1,0 +1,85 @@
+# Three-replica, Raft-replicated deployment.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.raft.yml up --build
+#
+# The base `agent` service is parked behind the "standalone" profile so exactly
+# three replicas run.  Every replica shares the `agent_data` volume: the SQLite
+# incident database also acts as the fencing authority, so a partitioned
+# ex-leader's writes are rejected by the same compare-and-swap that serialises
+# incident transitions.  Only the elected leader observes, plans and executes
+# remediations; the other two answer API reads and stand by for failover.
+#
+# Failover drill:
+#   docker compose -f docker-compose.yml -f docker-compose.raft.yml stop agent-1
+#   # a new leader is elected within the 150-300 ms window and takes over
+#   curl -s http://localhost:8002/incidents
+
+x-raft-env: &raft-env
+  INCIDENT_DB_PATH: /data/incidents.sqlite3
+  RUNTIME_DIR: /runtime
+  NGINX_CONF_DIR: /nginx_conf
+  DOCKER_HOST: tcp://docker-socket-proxy:2375
+  DOCKER_SOCKET_PATH: ""
+  HEALTH_URL: http://nginx/health
+  AGENT_POLL_INTERVAL_S: "2"
+  DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME:-docker-incident-controller}_default
+  NGINX_CONF_VOLUME: ${COMPOSE_PROJECT_NAME:-docker-incident-controller}_nginx_conf
+  SANDBOX_PROJECT: ${COMPOSE_PROJECT_NAME:-docker-incident-controller}
+  RAFT_PORT: "19001"
+  RAFT_BIND_ADDRESS: 0.0.0.0:19001
+  RAFT_ELECTION_TIMEOUT_MIN_MS: "150"
+  RAFT_ELECTION_TIMEOUT_MAX_MS: "300"
+  RAFT_HEARTBEAT_INTERVAL_MS: "50"
+
+x-raft-agent: &raft-agent
+  build: .
+  restart: unless-stopped
+  environment:
+    <<: *raft-env
+  volumes:
+    - agent_data:/data
+    - runtime:/runtime
+    - nginx_conf:/nginx_conf
+    - ./services/nginx/site.conf:/workspace/services/nginx/site.conf:ro
+  depends_on:
+    config-init:
+      condition: service_completed_successfully
+    docker-socket-proxy:
+      condition: service_started
+  networks:
+    - default
+    - socket_proxy
+
+services:
+  # Single-node mode is opt-in with `--profile standalone`.
+  agent:
+    profiles:
+      - standalone
+
+  agent-1:
+    <<: *raft-agent
+    environment:
+      <<: *raft-env
+      RAFT_NODE_ID: agent-1
+      # A replica lists only its peers, never itself.
+      RAFT_PEERS: agent-2=agent-2:19001,agent-3=agent-3:19001
+    ports:
+      - "${AGENT1_PORT:-8001}:8000"
+
+  agent-2:
+    <<: *raft-agent
+    environment:
+      <<: *raft-env
+      RAFT_NODE_ID: agent-2
+      RAFT_PEERS: agent-1=agent-1:19001,agent-3=agent-3:19001
+    ports:
+      - "${AGENT2_PORT:-8002}:8000"
+
+  agent-3:
+    <<: *raft-agent
+    environment:
+      <<: *raft-env
+      RAFT_NODE_ID: agent-3
+      RAFT_PEERS: agent-1=agent-1:19001,agent-2=agent-2:19001
+    ports:
+      - "${AGENT3_PORT:-8003}:8000"

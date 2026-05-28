@@ -60,6 +60,133 @@ graph TD
 | **Security Boundaries** | Uses `pathlib.Path.resolve` to prevent directory traversal during file-read/write tool operations. |
 | **Config Separation** | `Dockerfile` cleanly separates code from configuration by relying on Docker `volumes` (bind mounts) instead of statically baking configurations into the image. |
 | **Code Hygiene** | DRY principles are enforced (e.g., centralized `build_docker_client` factory), and the package architecture is cleanly scoped with complete module hierarchies. |
+| **Raft Replication** | A 3–5 node Raft cluster (`agent/raft/`) elects one leader; only that leader runs the observe → detect → plan → execute pipeline. Elections use randomized 150–300 ms timeouts, heartbeats run every 50 ms, and entries commit on a quorum (`N/2 + 1`). |
+| **Fencing Tokens** | Every remediation action carries a monotonic `(term, log_index)` token issued by the Raft log. A partitioned ex-leader can never execute a duplicate restart because the shared fencing authority rejects tokens older than the newest leader's. |
+
+---
+
+## Replicated Consensus (Raft)
+
+A single controller is a single point of failure: if it dies, nothing remediates;
+if two copies run, they race and execute each restart twice. `agent/raft/`
+replaces the single-node polling loop with a small Raft cluster in which **only
+the elected leader touches the pipeline**.
+
+```mermaid
+graph TD
+    subgraph Cluster
+        A1[agent-1<br/>FOLLOWER] -->|RequestVote / AppendEntries<br/>gRPC + protobuf| A2[agent-2<br/>LEADER]
+        A3[agent-3<br/>FOLLOWER] -->|RequestVote / AppendEntries| A2
+        A1 <-->|heartbeat| A3
+    end
+
+    A2 -->|"leader-only"| Pipe[Observe → Detect → Persist → Plan → Execute]
+    Pipe --> DB[(Shared incident store<br/>+ fencing watermark)]
+    A1 -.->|read-only API| DB
+    A3 -.->|read-only API| DB
+```
+
+### Protocol (`proto/raft.proto`)
+
+Two RPCs, generated into `agent/raft/raft_pb2*.py` (checked in — `make proto`
+regenerates them, `protoc` is not needed to run the agent):
+
+| RPC | Direction | Fields |
+| :--- | :--- | :--- |
+| `RequestVote` | candidate → voter | `term`, `candidate_id`, `last_log_index`, `last_log_term` |
+| `AppendEntries` | leader → follower | `term`, `leader_id`, `prev_log_index`, `prev_log_term`, `entries`, `leader_commit` |
+
+Responses carry the responder's `term` so a stale leader or candidate steps down
+immediately, plus `vote_granted` / `success` / `match_index` for election and
+commit tracking.
+
+### Roles and timing (`agent/raft/node.py`)
+
+| Concern | Implementation |
+| :--- | :--- |
+| **States** | `FOLLOWER` → `CANDIDATE` → `LEADER` (plus `STOPPED` for crash simulation). |
+| **Election** | Randomized timeout (default 150–300 ms, configurable). On expiry the node increments its term, votes for itself and requests votes. A candidate with a stale log is refused (election restriction). |
+| **Heartbeats** | The leader sends `AppendEntries` every 50 ms, piggy-backing uncommitted entries and its `leader_commit`. |
+| **Commit tracking** | An entry commits once it is stored on `N/2 + 1` nodes *and* belongs to the leader's current term; followers advance their commit index from `leader_commit`. |
+| **Leader lease** | A leader that has not heard from a quorum for one minimum-election-timeout steps down, so a partitioned leader stops believing it is leader. |
+| **Log** | In-memory, starting with a sentinel entry at index 0; each new leader appends a no-op marker whose index seeds the fencing epoch. |
+
+### Fencing tokens (`agent/raft/fencing.py`, `agent/executor/runner.py`)
+
+Terms alone are not enough: a leader that is partitioned for a few hundred
+milliseconds may still *think* it leads. Every remediation action therefore
+carries a monotonic token:
+
+```
+FencingToken(term, log_index)     # term of the leader, index of its action entry
+```
+
+* `RaftRemediationFence.authorize()` appends an `action` command to the Raft log
+  (so the intent is replicated and auditable) and returns `(term, index)`.
+* The shared `FencingAuthority` (SQLite in the demo, compare-and-swap on one row)
+  only accepts tokens at or above its high-water mark — anything older raises
+  `StaleFencingToken`.
+* A node that lost leadership raises `NotLeaderError` before a token is issued.
+* Tokens are persisted with each action row (`actions.fencing_term`,
+  `actions.fencing_index`) and surfaced as `ActionRecord.fencing_token`.
+
+When fencing refuses an action, nothing is executed: the incident becomes
+`FAILED` (`leadership_lost`) if the plan had not started, or `NEEDS_HUMAN` when a
+partially applied plan was interrupted. The new leader can then safely retry.
+
+### Running a cluster
+
+```bash
+# 3 replicas + targets (adds agent-1..3 on ports 8001-8003, shares agent_data)
+docker compose -f docker-compose.yml -f docker-compose.raft.yml up --build
+
+# failover drill
+docker compose -f docker-compose.yml -f docker-compose.raft.yml stop agent-1
+curl -s http://localhost:8002/incidents
+```
+
+Bare metal:
+
+```bash
+pip install -e ".[raft,dev]"
+RAFT_NODE_ID=agent-1 RAFT_PEERS=agent-2=127.0.0.1:19002,agent-3=127.0.0.1:19003 \
+RAFT_BIND_ADDRESS=127.0.0.1:19001 python -m agent.core.worker --raft
+```
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `RAFT_NODE_ID` | *(unset)* | Identity of this replica. Setting it (or `RAFT_PEERS`) enables Raft mode. |
+| `RAFT_PEERS` | *(empty)* | `node-id=host:port` map of the other replicas. Never list this node. |
+| `RAFT_BIND_ADDRESS` / `RAFT_PORT` | `0.0.0.0:19001` | Where the gRPC Raft service listens. |
+| `RAFT_ELECTION_TIMEOUT_MIN_MS` / `MAX_MS` | `150` / `300` | Randomized election window. |
+| `RAFT_HEARTBEAT_INTERVAL_MS` | `50` | Leader heartbeat period (must be below the minimum election timeout). |
+
+Only the leader runs observation and remediation; followers keep serving the
+read-only API. Startup recovery (`IN_PROGRESS → NEEDS_HUMAN`) now runs when a
+node **becomes** leader rather than on every process start, so a booting follower
+cannot corrupt a live leader's work.
+
+### Verifying
+
+```bash
+make raft-test     # elections, step-down, re-election, fencing, gRPC, wiring
+```
+
+The suite spins up in-process 3- and 5-node clusters (deterministic queued
+transport, manual ticks) plus a real 3-node cluster over localhost gRPC, and
+asserts:
+
+* exactly one leader is elected and every follower adopts it;
+* a leader steps down on a higher term (from `RequestVote` and `AppendEntries`);
+* an entry only commits with a quorum, never in a minority partition;
+* a crashed leader triggers re-election with a higher term, and no election
+  succeeds without a quorum;
+* every executed action carries an increasing fencing token, and a zombie leader
+  is refused before it can reach the restart tool;
+* only one replica's leadership gate is open at a time;
+* with three live replicas and a broken nginx, the container is restarted
+  **exactly once** and every action of the single plan carries an increasing
+  token from one leader epoch (see `tests/unit/test_raft_pipeline_e2e.py`).
 
 ---
 
@@ -80,6 +207,11 @@ POLL_INTERVAL_SECONDS=5
 LOG_FORMAT=json
 # Maximum automated remediation attempts before escalating
 MAX_RETRIES=3
+
+# Optional: join a Raft cluster (all three must be set per replica)
+RAFT_NODE_ID=agent-1
+RAFT_PEERS=agent-2=agent-2:19001,agent-3=agent-3:19001
+RAFT_BIND_ADDRESS=0.0.0.0:19001
 ```
 </details>
 
@@ -155,7 +287,7 @@ stateDiagram-v2
     IN_PROGRESS --> NEEDS_HUMAN : Unsafe/Unknown
 ```
 
-On startup, any incident left in the `IN_PROGRESS` state due to a shutdown is transitioned to `NEEDS_HUMAN` or `FAILED` to prevent unsafe resumption of tasks.
+On startup, any incident left in the `IN_PROGRESS` state due to a shutdown is transitioned to `NEEDS_HUMAN` or `FAILED` to prevent unsafe resumption of tasks. In Raft mode this recovery runs when a replica *becomes* leader (never on a follower), so a restart cannot clobber the live leader's in-flight work.
 
 ---
 
@@ -165,7 +297,9 @@ On startup, any incident left in the `IN_PROGRESS` state due to a shutdown is tr
 This system is an experimental proof-of-concept. The following constraints apply:
 
 - **Restricted Mounts**: The agent requires direct write access to local `runtime` and `nginx_conf` volume mounts to execute fixes. This bypasses standard orchestrator configurations and introduces a file-system attack surface.
-- **Single Node Concurrency**: Designed strictly for a single-instance deployment. Running concurrent workers will cause database lock contention and duplicate execution.
+- **Raft State Is In-Memory**: Terms, votes and the log live in process memory. A restarted replica rejoins as a fresh follower (the cluster keeps availability), but a production deployment needs a durable log and persisted `currentTerm`/`votedFor`. Pre-vote is not implemented, so a long isolated node can inflate its term and briefly delay the majority.
+- **Shared Store Required**: Raft mode assumes every replica points at the same `INCIDENT_DB_PATH`, which doubles as the fencing authority. Without a shared store the fencing guarantee degrades to per-process only.
+- **Single Node Mode Still Exists**: Without `RAFT_NODE_ID` the agent runs the original single-instance loop; running several such workers concurrently still causes duplicate execution.
 - **Predefined Rule Scope**: Only handles explicitly hardcoded failure signatures. It does not use LLMs or dynamic heuristics to explore unknown anomalies.
 - **Docker Dependency**: Tightly coupled to the Docker API syntax. It does not support Kubernetes or containerd natively.
 - **Transient Error Resilience**: While the loop skips temporarily faulty containers, prolonged unavailability of the `docker-socket-proxy` will halt observation entirely.

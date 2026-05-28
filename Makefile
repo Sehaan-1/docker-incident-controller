@@ -1,4 +1,4 @@
-.PHONY: api once worker test unit integration lint compose-up compose-down demo phase-d-demo health break-nginx break-app
+.PHONY: api once worker raft proto test unit raft-test integration lint compose-up compose-down demo phase-d-demo health break-nginx break-app
 
 api:
 	uvicorn agent.api.main:app --reload --host 0.0.0.0 --port 8000
@@ -9,8 +9,20 @@ once:
 worker:
 	python -m agent.core.worker --loop
 
+# Raft-replicated worker: needs RAFT_NODE_ID + RAFT_PEERS (see README).
+raft:
+	python -m agent.core.worker --raft
+
+# Regenerate agent/raft/raft_pb2*.py from proto/raft.proto.
+proto:
+	python -m grpc_tools.protoc -Iproto --python_out=agent/raft --grpc_python_out=agent/raft proto/raft.proto
+	python -c "import pathlib; p = pathlib.Path('agent/raft/raft_pb2_grpc.py'); p.write_text(p.read_text().replace('import raft_pb2 as raft__pb2', 'from agent.raft import raft_pb2 as raft__pb2'))"
+
 test unit:
 	pytest tests/unit
+
+raft-test:
+	pytest tests/unit/test_raft_protocol.py tests/unit/test_raft_cluster.py tests/unit/test_raft_fencing.py tests/unit/test_raft_leader_gate.py tests/unit/test_raft_grpc.py tests/unit/test_raft_runtime.py tests/unit/test_raft_pipeline_e2e.py -v
 
 integration:
 	pytest tests/integration
