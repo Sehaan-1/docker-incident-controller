@@ -65,11 +65,18 @@ class AppendEntriesResponse:
     follower_id: str = ""
 
 
-RaftRequest = Union[RequestVoteRequest, AppendEntriesRequest]
-RaftResponse = Union[RequestVoteResponse, AppendEntriesResponse]
-RaftMessage = Union[RequestVoteRequest, RequestVoteResponse, AppendEntriesRequest, AppendEntriesResponse]
+@dataclass(frozen=True)
+class InstallSnapshotRequest:
+    term: int
+    leader_id: str
+    snapshot: bytes
 
-REQUEST_TYPES: tuple[type, ...] = (RequestVoteRequest, AppendEntriesRequest)
+
+RaftRequest = Union[RequestVoteRequest, AppendEntriesRequest, InstallSnapshotRequest]
+RaftResponse = Union[RequestVoteResponse, AppendEntriesResponse]
+RaftMessage = Union[RaftRequest, RaftResponse]
+
+REQUEST_TYPES: tuple[type, ...] = (RequestVoteRequest, AppendEntriesRequest, InstallSnapshotRequest)
 RESPONSE_TYPES: tuple[type, ...] = (RequestVoteResponse, AppendEntriesResponse)
 
 

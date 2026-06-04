@@ -29,6 +29,7 @@ except ImportError as exc:  # pragma: no cover - dependency guard
 
 from agent.raft import raft_pb2, raft_pb2_grpc
 from agent.raft.messages import (
+    InstallSnapshotRequest,
     AppendEntriesRequest,
     AppendEntriesResponse,
     Envelope,
@@ -161,6 +162,12 @@ class GrpcRaftServicer(raft_pb2_grpc.RaftServiceServicer):
         response = self.node.handle_request_vote(request_vote_from_proto(request))
         return request_vote_response_to_proto(response)
 
+    def InstallSnapshot(self, request, context):
+        response = self.node.handle_install_snapshot(
+            InstallSnapshotRequest(request.term, request.leader_id, request.snapshot)
+        )
+        return append_entries_response_to_proto(response)
+
     def AppendEntries(  # noqa: N802 - gRPC method naming
         self, request: raft_pb2.AppendEntriesRequest, context: grpc.ServicerContext
     ) -> raft_pb2.AppendEntriesResponse:
@@ -194,7 +201,10 @@ def serve_node(
     max_workers: int = 4,
 ) -> GrpcRaftServer:
     """Start serving ``node``'s Raft RPCs on ``bind_address`` (``host:port``)."""
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=max_workers),
+        options=[("grpc.max_receive_message_length", 128 << 20)],
+    )
     raft_pb2_grpc.add_RaftServiceServicer_to_server(GrpcRaftServicer(node), server)
     port = server.add_insecure_port(bind_address)
     if port == 0:  # pragma: no cover - configuration error
@@ -249,9 +259,7 @@ class GrpcTransport:
         if channel is not None:
             channel.close()
 
-    def request(
-        self, source_id: str, target_id: str, message: RaftRequest
-    ) -> RaftResponse | None:
+    def request(self, source_id: str, target_id: str, message: RaftRequest) -> RaftResponse | None:
         address = self.addresses.get(target_id)
         if address is None:
             logger.debug("RAFT_GRPC_UNKNOWN_PEER source=%s target=%s", source_id, target_id)
@@ -260,15 +268,18 @@ class GrpcTransport:
         try:
             if isinstance(message, RequestVoteRequest):
                 return request_vote_response_from_proto(
-                    stub.RequestVote(
-                        request_vote_to_proto(message), timeout=self.rpc_timeout_s
-                    )
+                    stub.RequestVote(request_vote_to_proto(message), timeout=self.rpc_timeout_s)
+                )
+            if isinstance(message, InstallSnapshotRequest):
+                request = raft_pb2.InstallSnapshotRequest(
+                    term=message.term, leader_id=message.leader_id, snapshot=message.snapshot
+                )
+                return append_entries_response_from_proto(
+                    stub.InstallSnapshot(request, timeout=self.rpc_timeout_s)
                 )
             if isinstance(message, AppendEntriesRequest):
                 return append_entries_response_from_proto(
-                    stub.AppendEntries(
-                        append_entries_to_proto(message), timeout=self.rpc_timeout_s
-                    )
+                    stub.AppendEntries(append_entries_to_proto(message), timeout=self.rpc_timeout_s)
                 )
         except grpc.RpcError as exc:  # pragma: no cover - network failure path
             logger.debug(
@@ -284,9 +295,7 @@ class GrpcTransport:
 
     def deliver(self, source_id: str, target_id: str, message: RaftMessage) -> bool:
         """Unused: gRPC returns RPC responses directly from the servicer."""
-        logger.debug(
-            "RAFT_GRPC_DELIVER_IGNORED source=%s target=%s", source_id, target_id
-        )
+        logger.debug("RAFT_GRPC_DELIVER_IGNORED source=%s target=%s", source_id, target_id)
         return False
 
     def drain(self, node_id: str) -> list[Envelope]:

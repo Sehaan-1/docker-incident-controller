@@ -2,7 +2,9 @@
 
 Modules
 -------
-messages   Dataclass wire types for RequestVote / AppendEntries.
+messages   Dataclass wire types for RequestVote / AppendEntries / InstallSnapshot.
+wal        CRC-protected persistent Raft state.
+snapshot   Checkpoint format shared by compaction and snapshot transfer.
 node       The Raft state machine (election, replication, commit, lease).
 transport  Pluggable message bus plus the in-process implementation.
 grpc       gRPC transport for proto/raft.proto (requires the ``raft`` extra).

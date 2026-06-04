@@ -6,11 +6,7 @@ from agent.raft import raft_pb2 as raft__pb2
 
 
 class RaftServiceStub(object):
-    """---------------------------------------------------------------------------
-    Service
-    ---------------------------------------------------------------------------
-
-    """
+    """Missing associated documentation comment in .proto file."""
 
     def __init__(self, channel):
         """Constructor.
@@ -18,6 +14,11 @@ class RaftServiceStub(object):
         Args:
             channel: A grpc.Channel.
         """
+        self.InstallSnapshot = channel.unary_unary(
+                '/raft.RaftService/InstallSnapshot',
+                request_serializer=raft__pb2.InstallSnapshotRequest.SerializeToString,
+                response_deserializer=raft__pb2.AppendEntriesResponse.FromString,
+                )
         self.RequestVote = channel.unary_unary(
                 '/raft.RaftService/RequestVote',
                 request_serializer=raft__pb2.RequestVoteRequest.SerializeToString,
@@ -31,11 +32,13 @@ class RaftServiceStub(object):
 
 
 class RaftServiceServicer(object):
-    """---------------------------------------------------------------------------
-    Service
-    ---------------------------------------------------------------------------
+    """Missing associated documentation comment in .proto file."""
 
-    """
+    def InstallSnapshot(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
 
     def RequestVote(self, request, context):
         """Missing associated documentation comment in .proto file."""
@@ -52,6 +55,11 @@ class RaftServiceServicer(object):
 
 def add_RaftServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
+            'InstallSnapshot': grpc.unary_unary_rpc_method_handler(
+                    servicer.InstallSnapshot,
+                    request_deserializer=raft__pb2.InstallSnapshotRequest.FromString,
+                    response_serializer=raft__pb2.AppendEntriesResponse.SerializeToString,
+            ),
             'RequestVote': grpc.unary_unary_rpc_method_handler(
                     servicer.RequestVote,
                     request_deserializer=raft__pb2.RequestVoteRequest.FromString,
@@ -70,11 +78,24 @@ def add_RaftServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class RaftService(object):
-    """---------------------------------------------------------------------------
-    Service
-    ---------------------------------------------------------------------------
+    """Missing associated documentation comment in .proto file."""
 
-    """
+    @staticmethod
+    def InstallSnapshot(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(request, target, '/raft.RaftService/InstallSnapshot',
+            raft__pb2.InstallSnapshotRequest.SerializeToString,
+            raft__pb2.AppendEntriesResponse.FromString,
+            options, channel_credentials,
+            insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
     @staticmethod
     def RequestVote(request,

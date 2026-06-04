@@ -31,6 +31,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from agent.raft.messages import (
+    InstallSnapshotRequest,
     AppendEntriesRequest,
     AppendEntriesResponse,
     Envelope,
@@ -71,6 +72,8 @@ def handle_request(node: RaftNode, message: RaftMessage) -> RaftResponse:
     """Dispatch an inbound RPC to the matching node handler."""
     if isinstance(message, RequestVoteRequest):
         return node.handle_request_vote(message)
+    if isinstance(message, InstallSnapshotRequest):
+        return node.handle_install_snapshot(message)
     if isinstance(message, AppendEntriesRequest):
         return node.handle_append_entries(message)
     raise TypeError(f"not a Raft request: {type(message).__name__}")
