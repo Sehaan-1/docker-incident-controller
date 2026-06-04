@@ -12,7 +12,7 @@ from agent.models.state_machine import IncidentStateMachine
 from agent.observer.observer import DockerClient, HealthClient, observe_once
 from agent.planner.registry import PlannerRegistry
 from agent.raft.leadership import AlwaysLeader, LeadershipGate, RemediationFence
-from agent.storage.sqlite_store import OptimisticLockError, SQLiteStore
+from agent.storage.store import OptimisticLockError, Store
 from agent.core.metrics import INCIDENT_CREATED_COUNT, INCIDENT_RETRY_COUNT, WORKER_PASS_COUNT
 
 logger = logging.getLogger("agent.orchestrator")
@@ -24,7 +24,7 @@ class RemediationOrchestrator:
         self,
         observer_docker_client: DockerClient,
         observer_health_client: HealthClient,
-        store: SQLiteStore,
+        store: Store,
         planner_registry: PlannerRegistry,
         health_url: str,
         label_filters: list[str],
@@ -65,9 +65,7 @@ class RemediationOrchestrator:
         candidates = detect_candidates(bundle)
 
         # 3. Persist atomically
-        with self.store.transaction() as conn:
-            observation_count = self.store.record_observations(bundle.observations, conn=conn)
-            created = self.store.create_incidents_from_candidates(candidates, conn=conn)
+        observation_count, created = self.store.persist_detection(bundle.observations, candidates)
 
         for incident in created:
             logger.warning(

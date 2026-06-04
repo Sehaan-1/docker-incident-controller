@@ -9,7 +9,7 @@ from agent.models.incident import IncidentRecord, IncidentStatus
 from agent.models.plan import Plan
 from agent.raft.fencing import FencingError, FencingToken, StaleFencingToken
 from agent.raft.leadership import RemediationFence
-from agent.storage.sqlite_store import OptimisticLockError, SQLiteStore
+from agent.storage.store import OptimisticLockError, Store
 from agent.tools.allowlist import get_tool
 from agent.tools.remediation import VerificationFailed
 from agent.core.metrics import (
@@ -22,7 +22,7 @@ logger = logging.getLogger("agent.executor")
 
 
 def execute_plan(
-    store: SQLiteStore,
+    store: Store,
     incident: IncidentRecord,
     plan_id: int,
     plan: Plan,
@@ -137,7 +137,7 @@ def execute_plan(
 
 
 def abort_for_fencing(
-    store: SQLiteStore,
+    store: Store,
     incident: IncidentRecord,
     exc: FencingError,
     *,
@@ -213,7 +213,7 @@ def abort_for_fencing(
 
 
 def transition_from_in_progress(
-    store: SQLiteStore,
+    store: Store,
     incident_id: str,
     *,
     to_status: IncidentStatus,

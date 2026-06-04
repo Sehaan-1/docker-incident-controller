@@ -21,6 +21,7 @@ from agent.models.incident import (
 from agent.models.plan import Plan, PlanRecord
 from agent.models.state_machine import IncidentStateMachine
 from agent.observer.observer import Observation
+from agent.storage.store import OptimisticLockError
 
 
 DEFAULT_DB_PATH = Path(".data/incidents.sqlite3")
@@ -31,10 +32,6 @@ ACTIVE_INCIDENT_STATUSES = (
     IncidentStatus.FAILED,
     IncidentStatus.NEEDS_HUMAN,
 )
-
-
-class OptimisticLockError(RuntimeError):
-    """Raised when a versioned state transition loses its compare-and-swap."""
 
 
 def utc_now() -> datetime:
@@ -193,6 +190,19 @@ class SQLiteStore:
             """
         )
 
+    def _timestamp(self) -> str:
+        return encode_dt(utc_now())
+
+    def _incident_id(self) -> str:
+        return str(uuid.uuid4())
+
+    def persist_detection(
+        self, observations: list[Observation], candidates: list[IncidentCandidate]
+    ) -> tuple[int, list[IncidentRecord]]:
+        with self.transaction() as conn:
+            count = self.record_observations(observations, conn=conn)
+            return count, self.create_incidents_from_candidates(candidates, conn=conn)
+
     def record_observations(
         self, observations: Iterable[Observation], conn: sqlite3.Connection | None = None
     ) -> int:
@@ -230,10 +240,10 @@ class SQLiteStore:
         if not candidates:
             return []
 
-        now = encode_dt(utc_now())
+        now = self._timestamp()
         candidate_rows = [
             (
-                str(uuid.uuid4()),  # id
+                self._incident_id(),  # id
                 candidate.type.value,  # type
                 IncidentStatus.OPEN.value,
                 candidate.summary,
@@ -295,7 +305,7 @@ class SQLiteStore:
         return [self._row_to_observation(row) for row in rows]
 
     def create_plan(self, plan: Plan) -> PlanRecord:
-        now = encode_dt(utc_now())
+        now = self._timestamp()
         with self.connection() as conn:
             cursor = conn.execute(
                 """
@@ -343,8 +353,8 @@ class SQLiteStore:
         status: IncidentStatus = IncidentStatus.OPEN,
         last_error_json: dict[str, Any] | None = None,
     ) -> IncidentRecord:
-        now = encode_dt(utc_now())
-        incident_id = str(uuid.uuid4())
+        now = self._timestamp()
+        incident_id = self._incident_id()
         with self.connection() as conn:
             conn.execute(
                 """
@@ -430,7 +440,7 @@ class SQLiteStore:
         increment_attempt: bool = False,
     ) -> IncidentRecord:
         IncidentStateMachine.assert_can_transition(from_status, to_status)
-        now = encode_dt(utc_now())
+        now = self._timestamp()
         with self.connection() as conn:
             cursor = conn.execute(
                 """
@@ -468,7 +478,7 @@ class SQLiteStore:
         IncidentStateMachine.assert_can_transition(
             IncidentStatus.IN_PROGRESS, IncidentStatus.NEEDS_HUMAN
         )
-        now = encode_dt(utc_now())
+        now = self._timestamp()
         error_json = encode_json(
             {
                 "failure_reason": "agent_restarted_while_in_progress",
@@ -525,7 +535,7 @@ class SQLiteStore:
         fencing_term: int | None = None,
         fencing_index: int | None = None,
     ) -> ActionRecord:
-        now = encode_dt(utc_now())
+        now = self._timestamp()
         with self.connection() as conn:
             cursor = conn.execute(
                 """
@@ -559,7 +569,7 @@ class SQLiteStore:
         watermark.  Returns False when a newer leader already acted, i.e. the
         caller is a stale leader and must not remediate.
         """
-        now = encode_dt(utc_now())
+        now = self._timestamp()
         with self.connection() as conn:
             conn.execute(
                 """
@@ -602,7 +612,7 @@ class SQLiteStore:
         error_json: dict[str, Any] | None = None,
     ) -> ActionRecord:
         action_status = ActionStatus(status)
-        now = encode_dt(utc_now())
+        now = self._timestamp()
         with self.connection() as conn:
             cursor = conn.execute(
                 """
