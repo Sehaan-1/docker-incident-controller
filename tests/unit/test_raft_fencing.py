@@ -181,7 +181,7 @@ def test_zombie_leader_cannot_execute_a_duplicate_restart(monkeypatch, store, cl
         def is_leader(self) -> bool:
             return True
 
-        def submit(self, command) -> int:
+        def submit_committed(self, command) -> int:
             self._index += 1
             return self._index
 

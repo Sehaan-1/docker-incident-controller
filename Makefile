@@ -22,7 +22,7 @@ test unit:
 	pytest tests/unit
 
 raft-test:
-	pytest tests/unit/test_raft_protocol.py tests/unit/test_raft_cluster.py tests/unit/test_raft_fencing.py tests/unit/test_raft_leader_gate.py tests/unit/test_raft_grpc.py tests/unit/test_raft_runtime.py tests/unit/test_raft_pipeline_e2e.py -v
+	pytest tests/unit/test_raft_protocol.py tests/unit/test_raft_cluster.py tests/unit/test_raft_fencing.py tests/unit/test_raft_leader_gate.py tests/unit/test_raft_grpc.py tests/unit/test_raft_runtime.py tests/unit/test_raft_pipeline_e2e.py tests/unit/test_raft_durability.py -v
 
 integration:
 	pytest tests/integration

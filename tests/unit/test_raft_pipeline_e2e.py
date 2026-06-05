@@ -1,7 +1,7 @@
 """End-to-end: three replicas, one leader, exactly one remediation.
 
 Each replica runs the real ``run_raft_loop`` (gRPC Raft node + gated pipeline)
-against a shared SQLite store.  The fake Docker client reports a broken nginx;
+against independent Raft stores.  The fake Docker client reports a broken nginx;
 exactly one replica may observe it, plan, restart the container once and resolve
 the incident — with a fencing token on every action.
 """
@@ -79,7 +79,7 @@ class FakeDockerClient:
     def container_logs(self, container_id: str, tail: int = 100):
         with self.state.lock:
             faulty = self.state.faulty
-        return "nginx: [emerg] unknown directive \"proxy_passs\"" if faulty else ""
+        return 'nginx: [emerg] unknown directive "proxy_passs"' if faulty else ""
 
 
 class FakeHealthClient:
@@ -121,9 +121,7 @@ def _install_fake_tools(monkeypatch, state: FaultState) -> None:
 
 
 def _settings(node_id: str, ports: dict[str, int]) -> RaftSettings:
-    peers = {
-        peer: f"127.0.0.1:{port}" for peer, port in ports.items() if peer != node_id
-    }
+    peers = {peer: f"127.0.0.1:{port}" for peer, port in ports.items() if peer != node_id}
     return RaftSettings(
         node_id=node_id,
         peers=peers,
@@ -143,6 +141,7 @@ def test_three_replicas_remediate_once_and_never_duplicate(tmp_path, monkeypatch
 
     ports = {f"agent-{index + 1}": free_port() for index in range(3)}
     stop_event = threading.Event()
+    replicas = []
     workers = [
         threading.Thread(
             target=run_raft_loop,
@@ -153,6 +152,7 @@ def test_three_replicas_remediate_once_and_never_duplicate(tmp_path, monkeypatch
                 "health_client": FakeHealthClient(state),
                 "poll_interval_s": 0.05,
                 "health_url": "http://nginx/health",
+                "on_ready": replicas.append,
                 "settings": _settings(node_id, ports),
             },
             name=f"replica-{node_id}",
@@ -167,8 +167,10 @@ def test_three_replicas_remediate_once_and_never_duplicate(tmp_path, monkeypatch
 
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            incidents = store.list_incidents()
-            if incidents and incidents[0].status is IncidentStatus.RESOLVED:
+            incidents = [replica.list_incidents() for replica in replicas]
+            if len(incidents) == 3 and all(
+                rows and rows[0].status is IncidentStatus.RESOLVED for rows in incidents
+            ):
                 break
             time.sleep(0.05)
     finally:
@@ -176,7 +178,9 @@ def test_three_replicas_remediate_once_and_never_duplicate(tmp_path, monkeypatch
         for worker in workers:
             worker.join(timeout=5.0)
 
-    incidents = store.list_incidents()
+    assert len(replicas) == 3
+    incidents = replicas[0].list_incidents()
+    assert all(replica.list_incidents() == incidents for replica in replicas)
     assert len(incidents) == 1, [incident.status.value for incident in incidents]
     incident = incidents[0]
     assert incident.type == "NGINX_CONFIG_ERROR"
@@ -185,7 +189,8 @@ def test_three_replicas_remediate_once_and_never_duplicate(tmp_path, monkeypatch
     # The container was restarted exactly once even though three agents ran.
     assert state.restarts == ["nginx"]
 
-    actions = store.list_actions(incident_id=incident.id)
+    actions = replicas[0].list_actions(incident_id=incident.id)
+    assert all(replica.list_actions(incident.id) == actions for replica in replicas)
     assert len(actions) == 5
     tokens = [action.fencing_token for action in actions]
     assert all(token is not None for token in tokens)

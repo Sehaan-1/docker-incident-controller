@@ -62,9 +62,9 @@ def test_append_entries_fields_match_specification():
     assert {field.name for field in log_entry.fields} == {"term", "index", "command"}
 
 
-def test_service_exposes_both_raft_rpcs():
+def test_service_exposes_all_raft_rpcs():
     service = raft_pb2.DESCRIPTOR.services_by_name["RaftService"]
-    assert {method.name for method in service.methods} == {"RequestVote", "AppendEntries"}
+    assert {method.name for method in service.methods} == {"RequestVote", "AppendEntries", "InstallSnapshot"}
 
 
 # ---------------------------------------------------------------------------
