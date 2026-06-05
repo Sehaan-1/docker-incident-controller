@@ -5,32 +5,30 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-
 from prometheus_client import make_asgi_app
 
 from agent.models.incident import ActionRecord, IncidentRecord, IncidentStatus, ObservationRecord
 from agent.raft.env import raft_enabled
+from agent.raft.fencing import NotLeaderError
 from agent.storage.sqlite_store import SQLiteStore
+from agent.storage.store import Store
 
 logger = logging.getLogger("agent.api")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    store = SQLiteStore.from_env()
-    store.initialize()
-    if raft_enabled():
-        # A follower must never mutate shared incident state; the elected leader
-        # performs recovery when it takes over (see agent.core.worker).
-        logger.info("Raft mode enabled: skipping per-process startup recovery")
-    else:
+    app.state.raft = raft_enabled()
+    if not app.state.raft:
+        store = SQLiteStore.from_env()
+        store.initialize()
         recovered = store.mark_in_progress_needs_human()
         if recovered:
             logger.error(
                 "Recovered %s incident(s) left IN_PROGRESS; marked NEEDS_HUMAN",
                 recovered,
             )
-    app.state.store = store
+        app.state.store = store
     yield
 
 
@@ -43,11 +41,23 @@ app = FastAPI(
 app.mount("/metrics", make_asgi_app())
 
 
-def get_store(request: Request) -> SQLiteStore:
-    return request.app.state.store
+def get_store(request: Request) -> Store:
+    state = request.app.state
+    if not state.raft:
+        return state.store
+    store = getattr(state, "raft_store", None)
+    if store is None:
+        raise HTTPException(503, "Raft node not ready")
+    try:
+        store.node.read_index()
+    except NotLeaderError as exc:
+        raise HTTPException(
+            503, {"message": str(exc), "leader": store.node.leader_id}, headers={"Retry-After": "1"}
+        ) from exc
+    return store
 
 
-StoreDep = Annotated[SQLiteStore, Depends(get_store)]
+StoreDep = Annotated[Store, Depends(get_store)]
 
 
 @app.get("/healthz")

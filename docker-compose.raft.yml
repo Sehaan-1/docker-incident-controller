@@ -3,16 +3,15 @@
 #   docker compose -f docker-compose.yml -f docker-compose.raft.yml up --build
 #
 # The base `agent` service is parked behind the "standalone" profile so exactly
-# three replicas run.  Every replica shares the `agent_data` volume: the SQLite
-# incident database also acts as the fencing authority, so a partitioned
-# ex-leader's writes are rejected by the same compare-and-swap that serialises
-# incident transitions.  Only the elected leader observes, plans and executes
-# remediations; the other two answer API reads and stand by for failover.
+# three replicas run. The shared volume hosts the external fencing watermark
+# and separate /data/raft/<node-id> directories for each replica's WAL.
+# Only the leader serves quorum-checked data reads and runs remediation.
+# Followers return 503 with a leader hint.
 #
 # Failover drill:
 #   docker compose -f docker-compose.yml -f docker-compose.raft.yml stop agent-1
 #   # a new leader is elected within the 150-300 ms window and takes over
-#   curl -s http://localhost:8002/incidents
+#   curl -fsS http://localhost:8002/incidents || curl -fsS http://localhost:8003/incidents
 
 x-raft-env: &raft-env
   INCIDENT_DB_PATH: /data/incidents.sqlite3

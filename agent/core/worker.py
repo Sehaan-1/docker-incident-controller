@@ -4,21 +4,26 @@ import argparse
 import json
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from threading import Event
+from typing import TYPE_CHECKING
 
 from agent.core.logs import setup_logging
 from agent.observer.docker_socket import build_docker_client
 from agent.observer.health import UrllibHealthClient
 from agent.observer.observer import DockerClient, HealthClient
-from agent.storage.sqlite_store import SQLiteStore
 from agent.pipeline.orchestrator import RemediationOrchestrator
+from agent.planner.registry import PlannerRegistry
+from agent.planner.strategies.app_crash import AppCrashLoopPlanner
+from agent.planner.strategies.nginx import NginxConfigErrorPlanner
+from agent.planner.strategies.retry_aware import RetryAwarePlanner
 from agent.raft.fencing import SQLiteFencingAuthority
 from agent.raft.leadership import LeadershipGate, LocalFencingFence, RemediationFence
-from agent.planner.registry import PlannerRegistry
-from agent.planner.strategies.nginx import NginxConfigErrorPlanner
-from agent.planner.strategies.app_crash import AppCrashLoopPlanner
-from agent.planner.strategies.retry_aware import RetryAwarePlanner
+from agent.storage.sqlite_store import SQLiteStore
+from agent.storage.store import Store
+
+if TYPE_CHECKING:
+    from agent.storage.raft_store import RaftStore
 
 logger = logging.getLogger("agent.worker")
 
@@ -39,7 +44,7 @@ def default_label_filters() -> list[str]:
     return ["sre.demo=true", f"com.docker.compose.project={project}"]
 
 def build_orchestrator(
-    store: SQLiteStore,
+    store: Store,
     docker_client: DockerClient | None = None,
     health_client: HealthClient | None = None,
     health_url: str | None = None,
@@ -47,6 +52,10 @@ def build_orchestrator(
     leadership: LeadershipGate | None = None,
     fence: RemediationFence | None = None,
 ) -> RemediationOrchestrator:
+    if fence is None:
+        if not isinstance(store, SQLiteStore):
+            raise ValueError("replicated stores require a remediation fence")
+        fence = LocalFencingFence(SQLiteFencingAuthority(store))
     registry = PlannerRegistry()
     registry.register(RetryAwarePlanner(NginxConfigErrorPlanner()))
     registry.register(RetryAwarePlanner(AppCrashLoopPlanner()))
@@ -61,7 +70,7 @@ def build_orchestrator(
         leadership=leadership,
         # Even without a Raft cluster every action carries a fencing token, so
         # the executor path (and its audit trail) stays identical.
-        fence=fence or LocalFencingFence(SQLiteFencingAuthority(store)),
+        fence=fence,
     )
 
 def recover_startup_state(store: SQLiteStore) -> None:
@@ -125,6 +134,7 @@ def run_raft_loop(
     poll_interval_s: float | None = None,
     health_url: str | None = None,
     settings: object | None = None,
+    on_ready: Callable[[RaftStore], None] | None = None,
 ) -> None:
     """Run the replication loop: a Raft node plus the leader-only pipeline.
 
@@ -146,21 +156,10 @@ def run_raft_loop(
             "Raft mode requires RAFT_NODE_ID and RAFT_PEERS environment variables"
         )
 
-    store.initialize()
-
-    # In a replicated deployment every replica sees the same database, so
-    # startup recovery must not run unconditionally: a follower booting would
-    # otherwise mark the live leader's IN_PROGRESS incidents as NEEDS_HUMAN.
-    # Instead it runs once whenever this node *becomes* leader, which is also
-    # exactly when a previous leader's half-finished work becomes stale.
-    def _recover_on_leadership(node, is_leader: bool, token) -> None:
-        if is_leader:
-            recover_startup_state(store)
-
-    runtime.node.add_leadership_listener(_recover_on_leadership)
-
+    if on_ready:
+        on_ready(runtime.store)
     orchestrator = build_orchestrator(
-        store,
+        runtime.store,
         docker_client,
         health_client,
         health_url,

@@ -9,15 +9,15 @@ Each replica runs three things:
 Configuration comes from the environment so the existing CLI keeps working::
 
     RAFT_NODE_ID=agent-1
-    RAFT_PEERS=agent-1=agent-1:19001,agent-2=agent-2:19001,agent-3=agent-3:19001
+    RAFT_PEERS=agent-2=agent-2:19001,agent-3=agent-3:19001
     RAFT_BIND_ADDRESS=0.0.0.0:19001
     RAFT_ELECTION_TIMEOUT_MIN_MS=150
     RAFT_ELECTION_TIMEOUT_MAX_MS=300
     RAFT_HEARTBEAT_INTERVAL_MS=50
 
 All replicas must share ``INCIDENT_DB_PATH`` (or an equivalent external store):
-the database doubles as the fencing authority, so a zombie leader's writes are
-rejected by the same compare-and-swap that serialises incident updates.
+this is used only for the external remediation fencing watermark. Each replica
+owns its own WAL, checkpoint and incident projection.
 """
 
 from __future__ import annotations
@@ -40,8 +40,8 @@ from agent.raft.leadership import (
 from agent.raft.node import (
     DEFAULT_ELECTION_TIMEOUT_RANGE_S,
     DEFAULT_HEARTBEAT_INTERVAL_S,
-    RaftNode,
 )
+from agent.storage.raft_store import RaftStore, recovery_command
 from agent.storage.sqlite_store import SQLiteStore
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -63,6 +63,8 @@ class RaftSettings:
     election_timeout_range_s: tuple[float, float] = DEFAULT_ELECTION_TIMEOUT_RANGE_S
     heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S
     rpc_timeout_s: float = 1.0
+    data_dir: str | None = None
+    snapshot_threshold: int = 1000
 
     @property
     def peer_ids(self) -> tuple[str, ...]:
@@ -77,6 +79,10 @@ class RaftSettings:
         return self.election_timeout_range_s[0]
 
     def validate(self) -> None:
+        if self.snapshot_threshold <= 0:
+            raise ValueError("snapshot threshold must be positive")
+        if "/" in self.node_id or self.node_id in (".", ".."):
+            raise ValueError("invalid node id")
         if not self.node_id:
             raise ValueError("RAFT_NODE_ID must be set")
         if self.node_id in self.peers:
@@ -130,6 +136,8 @@ def settings_from_env(env: Mapping[str, str] | None = None) -> RaftSettings | No
 
     settings = RaftSettings(
         node_id=node_id,
+        data_dir=env.get("RAFT_DATA_DIR"),
+        snapshot_threshold=int(env.get("RAFT_SNAPSHOT_THRESHOLD", "1000")),
         peers=parse_peer_spec(peers_spec),
         bind_address=bind_address,
         election_timeout_range_s=(low_ms / 1000.0, high_ms / 1000.0),
@@ -145,14 +153,15 @@ class RaftRuntime:
 
     def __init__(
         self,
-        node: RaftNode,
+        store: RaftStore,
         server: GrpcRaftServer | None,
         transport: GrpcTransport,
         authority: SQLiteFencingAuthority,
         fence: RaftRemediationFence,
         gate: RaftLeadershipGate,
     ) -> None:
-        self.node = node
+        self.store = store
+        self.node = store.node
         self.server = server
         self.transport = transport
         self.authority = authority
@@ -165,14 +174,19 @@ class RaftRuntime:
         transport = GrpcTransport(
             addresses=dict(settings.peers), rpc_timeout_s=settings.rpc_timeout_s
         )
-        node = RaftNode(
+        store.initialize()
+        replicated = RaftStore(
             settings.node_id,
             settings.peer_ids,
             transport,
+            data_dir=settings.data_dir or store.db_path.parent / "raft" / settings.node_id,
+            snapshot_threshold=settings.snapshot_threshold,
+            leadership_command=recovery_command,
             election_timeout_range=settings.election_timeout_range_s,
             heartbeat_interval_s=settings.heartbeat_interval_s,
             leader_lease_s=settings.leader_lease_s,
         )
+        node = replicated.node
         authority = SQLiteFencingAuthority(store)
         fence = RaftRemediationFence(node=node, authority=authority)
         node.add_leadership_listener(leadership_listener(fence))
@@ -185,7 +199,7 @@ class RaftRuntime:
             settings.quorum_size,
         )
         return cls(
-            node=node,
+            store=replicated,
             server=server,
             transport=transport,
             authority=authority,

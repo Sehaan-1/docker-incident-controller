@@ -114,8 +114,11 @@ class RaftRemediationFence:
             sort_keys=True,
             separators=(",", ":"),
         )
-        index = self.node.submit(command)
-        token = FencingToken(term=self.node.current_term, index=index)
+        term = self.node.current_term
+        index = self.node.submit_committed(command)
+        if self.node.current_term != term:
+            raise NotLeaderError("leadership changed during authorization")
+        token = FencingToken(term=term, index=index)
         self.authority.acquire(token, action_id=action_id)
         self._issued.append(token)
         logger.info(

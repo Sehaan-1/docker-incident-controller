@@ -5,8 +5,9 @@ import threading
 
 import uvicorn
 
-from agent.core.worker import run_polling_loop, run_raft_loop
+from agent.api.main import app
 from agent.core.logs import setup_logging
+from agent.core.worker import run_polling_loop, run_raft_loop
 from agent.raft.env import raft_enabled
 from agent.storage.sqlite_store import SQLiteStore
 
@@ -15,10 +16,14 @@ def main() -> int:
     setup_logging()
 
     stop_event = threading.Event()
-    worker_target = run_raft_loop if raft_enabled() else run_polling_loop
+    kwargs = {"store": SQLiteStore.from_env(), "stop_event": stop_event}
+    worker_target = run_polling_loop
+    if raft_enabled():
+        worker_target = run_raft_loop
+        kwargs["on_ready"] = lambda store: setattr(app.state, "raft_store", store)
     worker = threading.Thread(
         target=worker_target,
-        kwargs={"store": SQLiteStore.from_env(), "stop_event": stop_event},
+        kwargs=kwargs,
         name="incident-worker",
         daemon=True,
     )
@@ -26,7 +31,7 @@ def main() -> int:
 
     try:
         uvicorn.run(
-            "agent.api.main:app",
+            app,
             host=os.environ.get("API_HOST", "0.0.0.0"),
             port=int(os.environ.get("API_PORT", "8000")),
             log_level=os.environ.get("UVICORN_LOG_LEVEL", "info"),
