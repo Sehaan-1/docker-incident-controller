@@ -81,24 +81,56 @@ graph TD
     end
 
     A2 -->|"leader-only"| Pipe[Observe → Detect → Persist → Plan → Execute]
-    Pipe --> DB[(Shared incident store<br/>+ fencing watermark)]
-    A1 -.->|read-only API| DB
-    A3 -.->|read-only API| DB
+    Pipe -->|propose commands| A2
+    A2 -->|replicate| A1
+    A2 -->|replicate| A3
+    A1 --> DB1[(WAL + snapshot 1)]
+    A2 --> DB2[(WAL + snapshot 2)]
+    A3 --> DB3[(WAL + snapshot 3)]
+    Pipe -->|authorize tool| Fence[(Shared fencing watermark)]
 ```
 
 ### Protocol (`proto/raft.proto`)
 
-Two RPCs, generated into `agent/raft/raft_pb2*.py` (checked in — `make proto`
+Three RPCs, generated into `agent/raft/raft_pb2*.py` (checked in — `make proto`
 regenerates them, `protoc` is not needed to run the agent):
 
 | RPC | Direction | Fields |
 | :--- | :--- | :--- |
 | `RequestVote` | candidate → voter | `term`, `candidate_id`, `last_log_index`, `last_log_term` |
 | `AppendEntries` | leader → follower | `term`, `leader_id`, `prev_log_index`, `prev_log_term`, `entries`, `leader_commit` |
+| `InstallSnapshot` | leader → lagging follower | `term`, `leader_id`, CRC-protected snapshot (last included index, term and compressed state) |
 
 Responses carry the responder's `term` so a stale leader or candidate steps down
 immediately, plus `vote_granted` / `success` / `match_index` for election and
 commit tracking.
+
+### Durable state and linearizable reads
+
+`Store` separates the pipeline from persistence. Standalone mode still uses
+`SQLiteStore`. In Raft mode, `RaftStore` submits commands for detection batches,
+incident transitions, plans and action records, and waits for **quorum commit**.
+Each replica applies only committed commands to a private in-memory SQLite
+projection, reusing `IncidentStateMachine` checks. Timestamps and ID seeds come
+from the proposal. Replay never runs remediation tools. The shared SQLite file
+is used only for external action fencing; existing standalone incidents are **not**
+automatically imported into a new Raft cluster.
+
+`raft.wal` stores CRC32-protected records for terms, votes, entries and commit
+boundaries. A conflicting entry replaces the suffix from its index on replay.
+Changes are fsynced before success. Recovery discards an unterminated final
+append, but refuses a complete record with a bad CRC. At the threshold, a
+checkpoint containing the compressed database, Raft metadata and any uncommitted
+suffix replaces the WAL in one atomic rename (file and directory fsync). Later
+entries append to that same file. A lagging follower installs the checkpoint
+and resumes replication from its absolute index. Use a persistent directory
+with a **single writer per replica**; do not copy or reuse another node's WAL.
+
+Run `python -m agent.core.service` for the worker and API together. Every data
+GET, including `/incidents`, requires a committed current-term marker and a
+fresh quorum of leader heartbeats (ReadIndex). Followers and isolated leaders
+return HTTP **503**, with a leader ID hint when known. Retry on another replica;
+`/healthz` is a process check, not a leadership check.
 
 ### Roles and timing (`agent/raft/node.py`)
 
@@ -122,7 +154,7 @@ FencingToken(term, log_index)     # term of the leader, index of its action entr
 ```
 
 * `RaftRemediationFence.authorize()` appends an `action` command to the Raft log
-  (so the intent is replicated and auditable) and returns `(term, index)`.
+  and waits for commit before returning `(term, index)`.
 * The shared `FencingAuthority` (SQLite in the demo, compare-and-swap on one row)
   only accepts tokens at or above its high-water mark — anything older raises
   `StaleFencingToken`.
@@ -142,7 +174,7 @@ docker compose -f docker-compose.yml -f docker-compose.raft.yml up --build
 
 # failover drill
 docker compose -f docker-compose.yml -f docker-compose.raft.yml stop agent-1
-curl -s http://localhost:8002/incidents
+curl -fsS http://localhost:8002/incidents || curl -fsS http://localhost:8003/incidents
 ```
 
 Bare metal:
@@ -150,26 +182,29 @@ Bare metal:
 ```bash
 pip install -e ".[raft,dev]"
 RAFT_NODE_ID=agent-1 RAFT_PEERS=agent-2=127.0.0.1:19002,agent-3=127.0.0.1:19003 \
-RAFT_BIND_ADDRESS=127.0.0.1:19001 python -m agent.core.worker --raft
+RAFT_BIND_ADDRESS=127.0.0.1:19001 python -m agent.core.service
 ```
 
 | Variable | Default | Meaning |
 | :--- | :--- | :--- |
 | `RAFT_NODE_ID` | *(unset)* | Identity of this replica. Setting it (or `RAFT_PEERS`) enables Raft mode. |
+| `RAFT_DATA_DIR` | `raft/<node-id>` beside `INCIDENT_DB_PATH` | Per-replica WAL and checkpoint directory. |
+| `RAFT_SNAPSHOT_THRESHOLD` | `1000` | Applied entries since the last checkpoint. |
 | `RAFT_PEERS` | *(empty)* | `node-id=host:port` map of the other replicas. Never list this node. |
 | `RAFT_BIND_ADDRESS` / `RAFT_PORT` | `0.0.0.0:19001` | Where the gRPC Raft service listens. |
 | `RAFT_ELECTION_TIMEOUT_MIN_MS` / `MAX_MS` | `150` / `300` | Randomized election window. |
 | `RAFT_HEARTBEAT_INTERVAL_MS` | `50` | Leader heartbeat period (must be below the minimum election timeout). |
 
-Only the leader runs observation and remediation; followers keep serving the
-read-only API. Startup recovery (`IN_PROGRESS → NEEDS_HUMAN`) now runs when a
-node **becomes** leader rather than on every process start, so a booting follower
-cannot corrupt a live leader's work.
+Only the leader runs observation and remediation. Startup recovery
+(`IN_PROGRESS → NEEDS_HUMAN`) is the new term's replicated leadership marker,
+not a local mutation on follower startup.
 
 ### Verifying
 
 ```bash
-make raft-test     # elections, step-down, re-election, fencing, gRPC, wiring
+make raft-test
+# SIGKILL recovery and median reopen time with/without compaction:
+pytest -s tests/unit/test_raft_durability.py
 ```
 
 The suite spins up in-process 3- and 5-node clusters (deterministic queued
@@ -297,8 +332,8 @@ On startup, any incident left in the `IN_PROGRESS` state due to a shutdown is tr
 This system is an experimental proof-of-concept. The following constraints apply:
 
 - **Restricted Mounts**: The agent requires direct write access to local `runtime` and `nginx_conf` volume mounts to execute fixes. This bypasses standard orchestrator configurations and introduces a file-system attack surface.
-- **Raft State Is In-Memory**: Terms, votes and the log live in process memory. A restarted replica rejoins as a fresh follower (the cluster keeps availability), but a production deployment needs a durable log and persisted `currentTerm`/`votedFor`. Pre-vote is not implemented, so a long isolated node can inflate its term and briefly delay the majority.
-- **Shared Store Required**: Raft mode assumes every replica points at the same `INCIDENT_DB_PATH`, which doubles as the fencing authority. Without a shared store the fencing guarantee degrades to per-process only.
+- **Snapshot size**: Compaction bounds replay work, not observation history. The projection must fit in memory. Snapshotting is synchronous; the unary gRPC message limit is 128 MiB, including compressed state. Pre-vote is not implemented.
+- **Shared fencing authority**: The demo uses the same `INCIDENT_DB_PATH` across replicas for the external remediation watermark, not for incident replication.
 - **Single Node Mode Still Exists**: Without `RAFT_NODE_ID` the agent runs the original single-instance loop; running several such workers concurrently still causes duplicate execution.
 - **Predefined Rule Scope**: Only handles explicitly hardcoded failure signatures. It does not use LLMs or dynamic heuristics to explore unknown anomalies.
 - **Docker Dependency**: Tightly coupled to the Docker API syntax. It does not support Kubernetes or containerd natively.
