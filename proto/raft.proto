@@ -63,6 +63,10 @@ message AppendEntriesRequest {
   repeated LogEntry entries = 5;
   // Leader's known commit index, used to advance the follower's commit index.
   uint64 leader_commit = 6;
+  // Status metadata for read-only diagnostics; not used for consensus decisions.
+  uint64 leader_last_log_index = 7;
+  uint64 leader_quorum_acks = 8;
+  bool leader_quorum_available = 9;
 }
 
 message AppendEntriesResponse {

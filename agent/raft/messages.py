@@ -55,6 +55,11 @@ class AppendEntriesRequest:
     prev_log_term: int
     entries: tuple[LogEntry, ...] = field(default_factory=tuple)
     leader_commit: int = 0
+    # Observability metadata piggy-backed on heartbeats. It does not participate
+    # in Raft's safety decisions; followers use it for their read-only status API.
+    leader_last_log_index: int = 0
+    leader_quorum_acks: int = 0
+    leader_quorum_available: bool = False
 
 
 @dataclass(frozen=True)

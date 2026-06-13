@@ -32,6 +32,12 @@ from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 
+from agent.core.metrics import (
+    RAFT_ELECTIONS_TOTAL,
+    RAFT_SNAPSHOT_DURATION_SECONDS,
+    initialize_raft_metrics,
+    update_raft_metrics,
+)
 from agent.raft.fencing import FencingToken, NotLeaderError
 from agent.raft.messages import (
     AppendEntriesRequest,
@@ -125,9 +131,15 @@ class RaftNode:
         self._current_term = initial_term
         self._voted_for: str | None = None
         self._leader_id: str | None = None
+        self._last_leader_contact: float | None = None
+        self._known_leader_commit_index = 0
+        self._known_leader_last_log_index = 0
+        self._known_leader_quorum_acks = 0
+        self._known_leader_quorum_available = False
         self._log: list[LogEntry] = [LogEntry(term=0, index=0)]
         self._commit_index = 0
         self._last_applied = 0
+        self._last_quorum_ack: float | None = None
 
         if snapshot_threshold < 1 or (save_state is None) != (restore_state is None):
             raise ValueError("invalid snapshot configuration")
@@ -157,7 +169,6 @@ class RaftNode:
         self._match_index: dict[str, int] = {}
         self._recent_acks: dict[str, float] = {}
         self._votes: set[str] = set()
-        self._last_quorum_ack: float | None = None
         self._last_heartbeat_sent = 0.0
         self._election_deadline = 0.0
 
@@ -168,8 +179,10 @@ class RaftNode:
         self.transport = transport or InProcessTransport(queued=True)
         self.transport.register(self)
 
+        initialize_raft_metrics(self.node_id)
         with self._lock:
             self._reset_election_deadline_locked(self._clock())
+            self._update_metrics_locked()
 
     # ------------------------------------------------------------------
     # Introspection
@@ -261,6 +274,96 @@ class RaftNode:
                 "voted_for": self._voted_for,
             }
 
+    def cluster_status(self) -> dict[str, object]:
+        """Return this node's live, read-only view of cluster health.
+
+        Leaders report acknowledgements and per-peer log lag from their current
+        replication state. Followers report the most recent leader health view
+        piggy-backed on AppendEntries, along with their lag from that leader.
+        No quorum read or write is performed, so followers can always serve it.
+        """
+        now = self._clock()
+        with self._lock:
+            self._update_metrics_locked(now)
+            last_log_index = self._log[-1].index
+            is_leader = self._state is RaftState.LEADER and self._lease_valid_locked(now)
+            peer_replication: list[dict[str, object]] = []
+            leader_contact_fresh = False
+
+            if self._state is RaftState.LEADER:
+                quorum_acks, quorum_available = self._quorum_report_locked(now)
+                leader_commit_index = self._commit_index
+                leader_last_log_index = last_log_index
+                replication_lags = []
+                commit_lags = []
+                for peer_id in self._peers:
+                    match_index = self._match_index.get(peer_id, 0)
+                    last_ack = self._recent_acks.get(peer_id)
+                    ack_age = None if last_ack is None else max(0.0, now - last_ack)
+                    reachable = ack_age is not None and ack_age <= self._leader_lease_s
+                    lag = max(0, last_log_index - match_index)
+                    replication_lags.append(lag)
+                    commit_lags.append(max(0, self._commit_index - match_index))
+                    peer_replication.append(
+                        {
+                            "node_id": peer_id,
+                            "match_index": match_index,
+                            "replication_lag": lag,
+                            "reachable": reachable,
+                            "last_ack_age_seconds": ack_age,
+                        }
+                    )
+                replication_lag = max(replication_lags, default=0)
+                commit_lag = max(commit_lags, default=0)
+                leader_contact_age = None
+            else:
+                leader_commit_index = self._known_leader_commit_index
+                leader_last_log_index = self._known_leader_last_log_index
+                leader_contact_age = (
+                    None
+                    if self._last_leader_contact is None
+                    else max(0.0, now - self._last_leader_contact)
+                )
+                leader_contact_fresh = (
+                    self._leader_id is not None and now < self._election_deadline
+                )
+                quorum_acks = self._known_leader_quorum_acks if leader_contact_fresh else 0
+                quorum_available = bool(
+                    leader_contact_fresh and self._known_leader_quorum_available
+                )
+                replication_lag = max(0, leader_last_log_index - last_log_index)
+                commit_lag = max(0, leader_commit_index - self._commit_index)
+
+            healthy = bool(
+                quorum_available
+                and (
+                    is_leader
+                    or (self._state is RaftState.FOLLOWER and leader_contact_fresh)
+                )
+            )
+            return {
+                "enabled": True,
+                "node_id": self.node_id,
+                "state": self._state.value,
+                "term": self._current_term,
+                "leader_id": self._leader_id,
+                "is_leader": is_leader,
+                "healthy": healthy,
+                "cluster_size": len(self._peers) + 1,
+                "quorum_size": self._quorum(),
+                "quorum_acknowledgements": quorum_acks,
+                "quorum_available": quorum_available,
+                "commit_index": self._commit_index,
+                "last_applied": self._last_applied,
+                "last_log_index": last_log_index,
+                "leader_commit_index": leader_commit_index,
+                "leader_last_log_index": leader_last_log_index,
+                "replication_lag": replication_lag,
+                "commit_lag": commit_lag,
+                "last_leader_contact_age_seconds": leader_contact_age,
+                "peer_replication": peer_replication,
+            }
+
     # ------------------------------------------------------------------
     # Leadership listeners
     # ------------------------------------------------------------------
@@ -282,6 +385,7 @@ class RaftNode:
             if self._state is RaftState.STOPPED:
                 self._state = RaftState.FOLLOWER
                 self._reset_election_deadline_locked(self._clock())
+            self._update_metrics_locked()
             self._stop_event.clear()
             self._thread = threading.Thread(
                 target=self._run, name=f"raft-{self.node_id}", daemon=True
@@ -295,7 +399,13 @@ class RaftNode:
             term = self._current_term
             self._state = RaftState.STOPPED
             self._leader_id = None
+            self._last_leader_contact = None
+            self._known_leader_commit_index = 0
+            self._known_leader_last_log_index = 0
+            self._known_leader_quorum_acks = 0
+            self._known_leader_quorum_available = False
             self._last_quorum_ack = None
+            self._update_metrics_locked()
             thread, self._thread = self._thread, None
         self._stop_event.set()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
@@ -342,6 +452,7 @@ class RaftNode:
             elif current >= self._election_deadline:
                 self._start_election_locked(current)
                 campaign = self._state is RaftState.CANDIDATE
+            self._update_metrics_locked(current)
 
         if campaign:
             for peer in self._peers:
@@ -394,8 +505,16 @@ class RaftNode:
             entry = self._at(self._commit_index)
             if not self.is_leader() or entry.term != term:
                 raise NotLeaderError("no committed leader marker")
+            quorum_acks, quorum_available = self._quorum_report_locked(self._clock())
             heartbeat = AppendEntriesRequest(
-                term, self.node_id, entry.index, entry.term, leader_commit=entry.index
+                term,
+                self.node_id,
+                entry.index,
+                entry.term,
+                leader_commit=entry.index,
+                leader_last_log_index=self._log[-1].index,
+                leader_quorum_acks=quorum_acks,
+                leader_quorum_available=quorum_available,
             )
         votes = 1
         for peer in self._peers:
@@ -502,7 +621,18 @@ class RaftNode:
                     )
                 else:
                     self._leader_id = request.leader_id
-            self._reset_election_deadline_locked(self._clock())
+            contact_time = self._clock()
+            self._reset_election_deadline_locked(contact_time)
+            self._last_leader_contact = contact_time
+            self._known_leader_commit_index = max(
+                self._known_leader_commit_index, request.leader_commit
+            )
+            self._known_leader_last_log_index = max(
+                request.leader_last_log_index,
+                request.prev_log_index + len(request.entries),
+            )
+            self._known_leader_quorum_acks = request.leader_quorum_acks
+            self._known_leader_quorum_available = request.leader_quorum_available
 
             last_index = self._log[-1].index
             prev = request.prev_log_index
@@ -531,19 +661,37 @@ class RaftNode:
             return AppendEntriesResponse(self._current_term, True, matched, self.node_id)
 
     def handle_install_snapshot(self, request: InstallSnapshotRequest) -> AppendEntriesResponse:
-        with self._lock:
-            if self._state is RaftState.STOPPED or request.term < self._current_term:
-                return AppendEntriesResponse(self._current_term, False, self._base, self.node_id)
-            self._become_follower_locked(request.term, request.leader_id, reason="InstallSnapshot")
-            snap = Snapshot.decode(request.snapshot)
-            if not self._restore_state or snap.term > request.term:
-                return AppendEntriesResponse(self._current_term, False, self._base, self.node_id)
-            if snap.index > self._commit_index:
-                with self._storage_guard():
-                    self._replace_prefix(snap, request.snapshot)
-                    self._restore_state(snap.state)
-                    self._commit_index = self._last_applied = snap.index
-            return AppendEntriesResponse(self._current_term, True, snap.index, self.node_id)
+        started = time.perf_counter()
+        try:
+            with self._lock:
+                if self._state is RaftState.STOPPED or request.term < self._current_term:
+                    return AppendEntriesResponse(
+                        self._current_term, False, self._base, self.node_id
+                    )
+                self._become_follower_locked(
+                    request.term, request.leader_id, reason="InstallSnapshot"
+                )
+                snap = Snapshot.decode(request.snapshot)
+                if not self._restore_state or snap.term > request.term:
+                    return AppendEntriesResponse(
+                        self._current_term, False, self._base, self.node_id
+                    )
+                self._last_leader_contact = self._clock()
+                self._known_leader_commit_index = max(self._known_leader_commit_index, snap.index)
+                self._known_leader_last_log_index = max(
+                    self._known_leader_last_log_index, snap.index
+                )
+                if snap.index > self._commit_index:
+                    with self._storage_guard():
+                        self._replace_prefix(snap, request.snapshot)
+                        self._restore_state(snap.state)
+                        self._commit_index = self._last_applied = snap.index
+                self._update_metrics_locked()
+                return AppendEntriesResponse(self._current_term, True, snap.index, self.node_id)
+        finally:
+            RAFT_SNAPSHOT_DURATION_SECONDS.labels(node_id=self.node_id).observe(
+                time.perf_counter() - started
+            )
 
     # ------------------------------------------------------------------
     # RPC handlers (client side)
@@ -601,24 +749,35 @@ class RaftNode:
         self._state = RaftState.CANDIDATE
         self._persist(term=self._current_term + 1, vote=self.node_id)
         self._current_term += 1
+        RAFT_ELECTIONS_TOTAL.labels(node_id=self.node_id).inc()
         self._voted_for = self.node_id
         self._leader_id = None
+        self._last_leader_contact = None
+        self._known_leader_commit_index = 0
+        self._known_leader_last_log_index = 0
+        self._known_leader_quorum_acks = 0
+        self._known_leader_quorum_available = False
         self._votes = {self.node_id}
         self._last_quorum_ack = None
         self._reset_election_deadline_locked(now)
         logger.info("RAFT_ELECTION_STARTED node=%s term=%s", self.node_id, self._current_term)
         if len(self._votes) >= self._quorum():
             self._become_leader_locked()
+        self._update_metrics_locked(now)
 
     def _become_leader_locked(self) -> None:
+        election_voters = self._votes - {self.node_id}
         self._state = RaftState.LEADER
         self._leader_id = self.node_id
+        self._last_leader_contact = None
         self._votes = {self.node_id}
         last_index = self._log[-1].index
         self._next_index = {peer: last_index + 1 for peer in self._peers}
         self._match_index = {peer: 0 for peer in self._peers}
-        self._recent_acks = {}
         now = self._clock()
+        # Votes that elected this leader are a fresh quorum acknowledgement for
+        # the initial leader lease; AppendEntries responses take over afterward.
+        self._recent_acks = {peer: now for peer in election_voters if peer in self._peers}
         self._last_quorum_ack = now
         self._last_heartbeat_sent = 0.0  # force a heartbeat on the next tick
         # Leadership marker: gives every term a unique, strictly increasing
@@ -631,6 +790,7 @@ class RaftNode:
             self._log[-1].index,
         )
         self._notify_listeners_locked(True)
+        self._update_metrics_locked(now)
 
     def _become_follower_locked(
         self, term: int, leader_id: str | None = None, *, reason: str = ""
@@ -640,8 +800,19 @@ class RaftNode:
             self._persist(term=term, vote=None)
             self._current_term = term
             self._voted_for = None
+            self._last_leader_contact = None
+            self._known_leader_commit_index = 0
+            self._known_leader_last_log_index = 0
+            self._known_leader_quorum_acks = 0
+            self._known_leader_quorum_available = False
         self._state = RaftState.FOLLOWER
         self._leader_id = leader_id
+        if leader_id is None:
+            self._last_leader_contact = None
+            self._known_leader_commit_index = 0
+            self._known_leader_last_log_index = 0
+            self._known_leader_quorum_acks = 0
+            self._known_leader_quorum_available = False
         self._votes.clear()
         self._next_index.clear()
         self._match_index.clear()
@@ -656,6 +827,7 @@ class RaftNode:
                 reason or "newer term observed",
             )
             self._notify_listeners_locked(False)
+        self._update_metrics_locked()
 
     def _step_down_locked(self, reason: str) -> None:
         logger.warning(
@@ -707,6 +879,7 @@ class RaftNode:
             # later RPC or serve reads until a fresh process replays the WAL.
             self._failed = True
             self._state = RaftState.STOPPED
+            self._update_metrics_locked()
             raise
 
     def _persist(self, **fields) -> None:
@@ -719,6 +892,7 @@ class RaftNode:
             self._persist(commit=index)
             self._commit_index = index
             self._apply_committed_locked()
+            self._update_metrics_locked()
 
     def _apply_committed_locked(self) -> None:
         with self._storage_guard():
@@ -729,8 +903,14 @@ class RaftNode:
                 self._last_applied = entry.index
             if self._save_state and self._last_applied - self._base >= self._threshold:
                 index = self._last_applied
-                snap = Snapshot(index, self._at(index).term, self._save_state())
-                self._replace_prefix(snap, snap.encode())
+                started = time.perf_counter()
+                try:
+                    snap = Snapshot(index, self._at(index).term, self._save_state())
+                    self._replace_prefix(snap, snap.encode())
+                finally:
+                    RAFT_SNAPSHOT_DURATION_SECONDS.labels(node_id=self.node_id).observe(
+                        time.perf_counter() - started
+                    )
 
     def _replace_prefix(self, snap: Snapshot, encoded: bytes) -> None:
         suffix = []
@@ -771,6 +951,7 @@ class RaftNode:
                 request = InstallSnapshotRequest(self._current_term, self.node_id, self._snapshot)
             else:
                 prev = self._at(next_index - 1)
+                quorum_acks, quorum_available = self._quorum_report_locked(self._clock())
                 request = AppendEntriesRequest(
                     self._current_term,
                     self.node_id,
@@ -778,6 +959,9 @@ class RaftNode:
                     prev.term,
                     tuple(self._log[next_index - self._base :]),
                     self._commit_index,
+                    leader_last_log_index=self._log[-1].index,
+                    leader_quorum_acks=quorum_acks,
+                    leader_quorum_available=quorum_available,
                 )
         try:
             response = self.transport.request(self.node_id, peer_id, request)
@@ -795,6 +979,30 @@ class RaftNode:
     # ------------------------------------------------------------------
     def _quorum(self) -> int:
         return (len(self._peers) + 1) // 2 + 1
+
+    def _quorum_report_locked(self, now: float) -> tuple[int, bool]:
+        if self._state is RaftState.LEADER:
+            fresh_peers = sum(
+                1
+                for acknowledged_at in self._recent_acks.values()
+                if (now - acknowledged_at) <= self._leader_lease_s
+            )
+            acknowledgements = 1 + fresh_peers
+            return (
+                acknowledgements,
+                acknowledgements >= self._quorum() and self._lease_valid_locked(now),
+            )
+        acknowledgements = len(self._votes)
+        return acknowledgements, acknowledgements >= self._quorum()
+
+    def _update_metrics_locked(self, now: float | None = None) -> None:
+        current = self._clock() if now is None else now
+        update_raft_metrics(
+            self.node_id,
+            term=self._current_term,
+            is_leader=(self._state is RaftState.LEADER and self._lease_valid_locked(current)),
+            commit_index=self._commit_index,
+        )
 
     def _reset_election_deadline_locked(self, now: float) -> None:
         self._election_deadline = now + self._rng.uniform(*self._election_timeout_range)

@@ -56,6 +56,9 @@ def test_append_entries_fields_match_specification():
         "prev_log_term",
         "entries",
         "leader_commit",
+        "leader_last_log_index",
+        "leader_quorum_acks",
+        "leader_quorum_available",
     ]
     assert descriptor.fields_by_name["entries"].message_type.name == "LogEntry"
     log_entry = raft_pb2.LogEntry.DESCRIPTOR
@@ -120,6 +123,9 @@ def test_append_entries_protobuf_roundtrip_including_entries_and_commit():
             LogEntry(term=9, index=5),
         ),
         leader_commit=3,
+        leader_last_log_index=5,
+        leader_quorum_acks=2,
+        leader_quorum_available=True,
     )
     encoded = grpc_transport.append_entries_to_proto(original)
     decoded = grpc_transport.append_entries_from_proto(

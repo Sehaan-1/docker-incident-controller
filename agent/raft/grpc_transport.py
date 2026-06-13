@@ -109,6 +109,9 @@ def append_entries_to_proto(
         prev_log_term=message.prev_log_term,
         entries=[log_entry_to_proto(entry) for entry in message.entries],
         leader_commit=message.leader_commit,
+        leader_last_log_index=message.leader_last_log_index,
+        leader_quorum_acks=message.leader_quorum_acks,
+        leader_quorum_available=message.leader_quorum_available,
     )
 
 
@@ -122,6 +125,9 @@ def append_entries_from_proto(
         prev_log_term=proto.prev_log_term,
         entries=tuple(log_entry_from_proto(entry) for entry in proto.entries),
         leader_commit=proto.leader_commit,
+        leader_last_log_index=proto.leader_last_log_index,
+        leader_quorum_acks=proto.leader_quorum_acks,
+        leader_quorum_available=proto.leader_quorum_available,
     )
 
 
