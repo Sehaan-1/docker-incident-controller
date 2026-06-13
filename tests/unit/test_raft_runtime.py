@@ -35,6 +35,10 @@ def test_peer_spec_parsing():
         "agent-3": "agent-3:19001",
     }
     assert parse_peer_spec("") == {}
+    assert parse_peer_spec("agent-2:50051, agent-3:50051") == {
+        "agent-2": "agent-2:50051",
+        "agent-3": "agent-3:50051",
+    }
     with pytest.raises(ValueError):
         parse_peer_spec("agent-2")
     with pytest.raises(ValueError):

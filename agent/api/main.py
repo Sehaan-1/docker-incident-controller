@@ -65,6 +65,43 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/cluster/status")
+def cluster_status(request: Request) -> dict[str, object]:
+    """Return this replica's Raft status without requiring a quorum read.
+
+    Unlike the incident endpoints, this diagnostic endpoint is intentionally
+    available on followers and during quorum loss. It reports the local view,
+    including the last leader identity and observed replication lag.
+    """
+    state = request.app.state
+    if not state.raft:
+        return {
+            "enabled": False,
+            "node_id": None,
+            "state": "STANDALONE",
+            "term": 0,
+            "leader_id": None,
+            "is_leader": False,
+            "healthy": True,
+            "quorum_size": 1,
+            "quorum_acknowledgements": 0,
+            "quorum_available": False,
+            "commit_index": 0,
+            "last_applied": 0,
+            "last_log_index": 0,
+            "leader_commit_index": 0,
+            "leader_last_log_index": 0,
+            "replication_lag": 0,
+            "commit_lag": 0,
+            "peer_replication": [],
+        }
+
+    store = getattr(state, "raft_store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="Raft node not ready")
+    return store.node.cluster_status()
+
+
 @app.get("/incidents", response_model=list[IncidentRecord])
 def list_incidents(
     store: StoreDep,

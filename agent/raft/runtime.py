@@ -102,15 +102,27 @@ class RaftSettings:
 
 
 def parse_peer_spec(spec: str) -> dict[str, str]:
-    """Parse ``node-1=host:port,node-2=host:port`` into a mapping."""
+    """Parse peer endpoints into a mapping.
+
+    The explicit ``node-id=host:port`` form supports arbitrary node IDs. The
+    shorthand ``host:port`` form uses the hostname as the node ID, which is
+    convenient for Compose service names such as ``agent-2:50051``.
+    """
     peers: dict[str, str] = {}
     for chunk in spec.split(","):
         entry = chunk.strip()
         if not entry:
             continue
         node_id, separator, address = entry.partition("=")
-        node_id, address = node_id.strip(), address.strip()
-        if not separator or not node_id or not address:
+        if separator:
+            node_id, address = node_id.strip(), address.strip()
+        else:
+            address = entry
+            host, port_separator, port = address.rpartition(":")
+            if not port_separator or not host.strip() or not port.strip():
+                raise ValueError(f"invalid RAFT_PEERS entry: {entry!r}")
+            node_id = host.strip().strip("[]")
+        if not node_id or not address:
             raise ValueError(f"invalid RAFT_PEERS entry: {entry!r}")
         if node_id in peers:
             raise ValueError(f"duplicate RAFT_PEERS entry: {node_id!r}")
