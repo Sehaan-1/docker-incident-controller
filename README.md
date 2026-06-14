@@ -177,6 +177,30 @@ docker compose -f docker-compose.yml -f docker-compose.raft.yml stop agent-1
 curl -fsS http://localhost:8002/incidents || curl -fsS http://localhost:8003/incidents
 ```
 
+For the five-node HA control plane, use the dedicated overlay. Raft gRPC is
+private to the internal `raft_internal` network; ports 8001–8005 expose only the
+read-only HTTP API. Each replica has its own persistent `/raft` volume, while
+the shared `agent_data` volume remains the external SQLite fencing authority.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ha.yml up --build
+
+# Inspect any replica, including followers. The status endpoint does not require
+# a quorum read and reports the last leader view, quorum, and replication lag.
+curl -fsS http://localhost:8001/cluster/status
+curl -fsS http://localhost:8005/cluster/status
+
+# Five-node quorum tolerates two unavailable replicas.
+docker compose -f docker-compose.yml -f docker-compose.ha.yml stop agent-1
+```
+
+`GET /cluster/status` is a local, read-only diagnostic: leaders include their
+per-peer replication progress; followers report the most recent leader identity
+and health metadata received in a heartbeat, plus their own log/commit lag.
+Scrape `/metrics` on each API port for `raft_term`, `raft_is_leader`,
+`raft_commit_index`, `raft_elections_total`, and
+`raft_snapshot_duration_seconds` alongside the incident metrics.
+
 Bare metal:
 
 ```bash
@@ -190,8 +214,8 @@ RAFT_BIND_ADDRESS=127.0.0.1:19001 python -m agent.core.service
 | `RAFT_NODE_ID` | *(unset)* | Identity of this replica. Setting it (or `RAFT_PEERS`) enables Raft mode. |
 | `RAFT_DATA_DIR` | `raft/<node-id>` beside `INCIDENT_DB_PATH` | Per-replica WAL and checkpoint directory. |
 | `RAFT_SNAPSHOT_THRESHOLD` | `1000` | Applied entries since the last checkpoint. |
-| `RAFT_PEERS` | *(empty)* | `node-id=host:port` map of the other replicas. Never list this node. |
-| `RAFT_BIND_ADDRESS` / `RAFT_PORT` | `0.0.0.0:19001` | Where the gRPC Raft service listens. |
+| `RAFT_PEERS` | *(empty)* | Other replicas as `node-id=host:port` entries, or Compose-style `host:port` entries (host becomes node ID). Never list this node. |
+| `RAFT_BIND_ADDRESS` / `RAFT_PORT` | `0.0.0.0:19001` | Where the gRPC Raft service listens (`50051` in the five-node HA overlay). |
 | `RAFT_ELECTION_TIMEOUT_MIN_MS` / `MAX_MS` | `150` / `300` | Randomized election window. |
 | `RAFT_HEARTBEAT_INTERVAL_MS` | `50` | Leader heartbeat period (must be below the minimum election timeout). |
 
@@ -276,6 +300,7 @@ docker compose up --build
 | **Agent API** | `http://localhost:8000` | Root API access exposing agent metadata. |
 | **Metrics** | `http://localhost:8000/metrics` | Prometheus metrics for health tracking. |
 | **Incidents** | `http://localhost:8000/incidents` | Read-only access to query incident data. |
+| **Cluster status** | `http://localhost:8000/cluster/status` | Local Raft state, leader identity, quorum view, and replication lag; available on followers. |
 | **Observations** | `http://localhost:8000/observations?limit=100` | Raw container states and health-check outputs. |
 | **App Health** | `http://localhost:8080/health` | The health endpoint of the target application. |
 
