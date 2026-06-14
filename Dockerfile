@@ -10,6 +10,6 @@ COPY agent ./agent
 
 RUN pip install --no-cache-dir ".[raft]"
 
-EXPOSE 8000
+EXPOSE 8000 19001 50051
 
 CMD ["python", "-m", "agent.core.service"]

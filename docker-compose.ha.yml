@@ -1,0 +1,138 @@
+# Five-replica Raft deployment. Use together with the base sandbox:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ha.yml up --build
+#
+# Raft traffic is not published to the host; agent-1..agent-5 exchange gRPC on
+# the isolated raft_internal network. Each replica gets its own persistent WAL
+# volume at /raft. The shared agent_data volume is only for the external SQLite
+# fencing watermark; incident state is replicated through each replica's WAL.
+
+x-ha-env: &ha-env
+  INCIDENT_DB_PATH: /data/incidents.sqlite3
+  RUNTIME_DIR: /runtime
+  NGINX_CONF_DIR: /nginx_conf
+  DOCKER_HOST: tcp://docker-socket-proxy:2375
+  DOCKER_SOCKET_PATH: ""
+  HEALTH_URL: http://nginx/health
+  AGENT_POLL_INTERVAL_S: "2"
+  DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME:-docker-incident-controller}_default
+  NGINX_CONF_VOLUME: ${COMPOSE_PROJECT_NAME:-docker-incident-controller}_nginx_conf
+  SANDBOX_PROJECT: ${COMPOSE_PROJECT_NAME:-docker-incident-controller}
+  RAFT_PORT: "50051"
+  RAFT_BIND_ADDRESS: 0.0.0.0:50051
+  RAFT_DATA_DIR: /raft
+  RAFT_ELECTION_TIMEOUT_MIN_MS: "150"
+  RAFT_ELECTION_TIMEOUT_MAX_MS: "300"
+  RAFT_HEARTBEAT_INTERVAL_MS: "50"
+
+x-ha-agent: &ha-agent
+  build: .
+  restart: unless-stopped
+  environment:
+    <<: *ha-env
+  depends_on:
+    config-init:
+      condition: service_completed_successfully
+    docker-socket-proxy:
+      condition: service_started
+  volumes:
+    - agent_data:/data
+    - runtime:/runtime
+    - nginx_conf:/nginx_conf
+    - ./services/nginx/site.conf:/workspace/services/nginx/site.conf:ro
+  networks:
+    - default
+    - socket_proxy
+    - raft_internal
+
+services:
+  # Keep the base single-node service available only when explicitly requested.
+  agent:
+    profiles:
+      - standalone
+
+  agent-1:
+    <<: *ha-agent
+    environment:
+      <<: *ha-env
+      RAFT_NODE_ID: agent-1
+      RAFT_PEERS: agent-2:50051,agent-3:50051,agent-4:50051,agent-5:50051
+    volumes:
+      - agent_data:/data
+      - agent-1-raft:/raft
+      - runtime:/runtime
+      - nginx_conf:/nginx_conf
+      - ./services/nginx/site.conf:/workspace/services/nginx/site.conf:ro
+    ports:
+      - "${AGENT1_PORT:-8001}:8000"
+
+  agent-2:
+    <<: *ha-agent
+    environment:
+      <<: *ha-env
+      RAFT_NODE_ID: agent-2
+      RAFT_PEERS: agent-1:50051,agent-3:50051,agent-4:50051,agent-5:50051
+    volumes:
+      - agent_data:/data
+      - agent-2-raft:/raft
+      - runtime:/runtime
+      - nginx_conf:/nginx_conf
+      - ./services/nginx/site.conf:/workspace/services/nginx/site.conf:ro
+    ports:
+      - "${AGENT2_PORT:-8002}:8000"
+
+  agent-3:
+    <<: *ha-agent
+    environment:
+      <<: *ha-env
+      RAFT_NODE_ID: agent-3
+      RAFT_PEERS: agent-1:50051,agent-2:50051,agent-4:50051,agent-5:50051
+    volumes:
+      - agent_data:/data
+      - agent-3-raft:/raft
+      - runtime:/runtime
+      - nginx_conf:/nginx_conf
+      - ./services/nginx/site.conf:/workspace/services/nginx/site.conf:ro
+    ports:
+      - "${AGENT3_PORT:-8003}:8000"
+
+  agent-4:
+    <<: *ha-agent
+    environment:
+      <<: *ha-env
+      RAFT_NODE_ID: agent-4
+      RAFT_PEERS: agent-1:50051,agent-2:50051,agent-3:50051,agent-5:50051
+    volumes:
+      - agent_data:/data
+      - agent-4-raft:/raft
+      - runtime:/runtime
+      - nginx_conf:/nginx_conf
+      - ./services/nginx/site.conf:/workspace/services/nginx/site.conf:ro
+    ports:
+      - "${AGENT4_PORT:-8004}:8000"
+
+  agent-5:
+    <<: *ha-agent
+    environment:
+      <<: *ha-env
+      RAFT_NODE_ID: agent-5
+      RAFT_PEERS: agent-1:50051,agent-2:50051,agent-3:50051,agent-4:50051
+    volumes:
+      - agent_data:/data
+      - agent-5-raft:/raft
+      - runtime:/runtime
+      - nginx_conf:/nginx_conf
+      - ./services/nginx/site.conf:/workspace/services/nginx/site.conf:ro
+    ports:
+      - "${AGENT5_PORT:-8005}:8000"
+
+volumes:
+  agent-1-raft:
+  agent-2-raft:
+  agent-3-raft:
+  agent-4-raft:
+  agent-5-raft:
+
+networks:
+  raft_internal:
+    internal: true
