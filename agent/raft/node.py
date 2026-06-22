@@ -175,6 +175,10 @@ class RaftNode:
         self._listeners: list[LeadershipListener] = []
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        # Counts local LEADER acquisitions. Lets an operator (or the chaos
+        # harness) tell two leadership epochs in one term apart, e.g. the
+        # original leader re-elected after a healed partition.
+        self._leadership_generation = 0
 
         self.transport = transport or InProcessTransport(queued=True)
         self.transport.register(self)
@@ -234,6 +238,17 @@ class RaftNode:
     @property
     def leader_lease_s(self) -> float:
         return self._leader_lease_s
+
+    @property
+    def leadership_generation(self) -> int:
+        """How many times this process has become leader.
+
+        A re-elected leader in the same term keeps the same ``current_term`` but
+        gets a new generation, which is what the chaos harness uses to attribute
+        remediation actions to one leadership epoch.
+        """
+        with self._lock:
+            return self._leadership_generation
 
     @property
     def quorum_size(self) -> int:
@@ -768,6 +783,7 @@ class RaftNode:
     def _become_leader_locked(self) -> None:
         election_voters = self._votes - {self.node_id}
         self._state = RaftState.LEADER
+        self._leadership_generation += 1
         self._leader_id = self.node_id
         self._last_leader_contact = None
         self._votes = {self.node_id}
