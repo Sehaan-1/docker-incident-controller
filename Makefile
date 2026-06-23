@@ -1,4 +1,6 @@
-.PHONY: api once worker raft proto test unit raft-test integration lint compose-up compose-down demo phase-d-demo health break-nginx break-app
+.PHONY: api once worker raft proto test unit raft-test integration lint compose-up compose-down \
+	demo phase-d-demo health break-nginx break-app chaos-run chaos-report chaos-test chaos-docker \
+	chaos-reset chaos-netem chaos-partition
 
 api:
 	uvicorn agent.api.main:app --reload --host 0.0.0.0 --port 8000
@@ -26,6 +28,35 @@ raft-test:
 
 integration:
 	pytest tests/integration
+
+# --- Chaos harness -----------------------------------------------------------
+# Full in-process chaos suite (5 replicas, partitions, loss, kills, benchmark).
+# Writes docs/chaos-report.md and docs/chaos-measurements.json.
+chaos-run chaos-report:
+	python chaos/run_suite.py --mode in-process --fail-on-invariant \
+		--report docs/chaos-report.md --json docs/chaos-measurements.json
+
+# Fast gate: harness unit tests + baseline/partition/loss/kill scenarios.
+# CHAOS_FULL=1 adds the inverted split, both loss profiles and the heal loop.
+chaos-test:
+	pytest tests/unit/test_chaos_harness.py tests/unit/test_chaos_scenarios.py -q
+
+# Same scenarios against the live 5-node Compose stack (needs Docker).
+chaos-docker:
+	python chaos/run_suite.py --mode docker --fail-on-invariant \
+		--report docs/chaos-report-docker.md --json docs/chaos-measurements-docker.json
+
+chaos-reset:
+	sh chaos/reset_sandbox.sh
+
+# Manual drills: sh-style helpers the runner uses under the hood.
+chaos-netem:
+	sh chaos/netem.sh apply --container $${CONTAINER:?set CONTAINER=...} \
+		--delay $${DELAY:-50ms} --jitter $${JITTER:-10ms} --loss $${LOSS:-10%}
+
+chaos-partition:
+	sh chaos/partition.sh $${ACTION:?set ACTION=isolate|heal} \
+		--project $${COMPOSE_PROJECT_NAME:-docker-incident-controller} --nodes $${NODES:?set NODES=agent-1,agent-2}
 
 lint:
 	ruff check .
