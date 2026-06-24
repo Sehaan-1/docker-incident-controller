@@ -26,3 +26,10 @@ htmlcov/
 *.swp
 *.swo
 .DS_Store
+
+# Chaos harness scratch directories (replica WALs) are regenerated on every run.
+.chaos-work/
+docs/.chaos-work/
+
+# Generated chaos output: regenerate with `make chaos-run`.
+docs/chaos-measurements.json

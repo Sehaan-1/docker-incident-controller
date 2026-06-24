@@ -249,6 +249,50 @@ asserts:
 
 ---
 
+## Chaos Testing Suite (`agent/chaos/`, `chaos/`)
+
+`fault_injection/` breaks one target by hand. The chaos suite automates it: it
+drives a **five-node Raft cluster** through partitions, packet loss and leader
+kills, and proves the safety properties from `docs/chaos-report.md` on every run.
+
+```bash
+make chaos-run          # full in-process suite, regenerates docs/chaos-report.md
+make chaos-test         # fast gate (harness units + 4 live scenarios)
+CHAOS_FULL=1 make chaos-test
+make chaos-docker       # same scenarios on the live 5-replica Compose stack
+```
+
+| Scenario | Fault | Proves |
+| :--- | :--- | :--- |
+| `baseline` | broken nginx, clean network | exactly one restart, 5/5 replicas converge |
+| `partition_3v2_nginx` / `_app` | `docker network disconnect` 3 vs 2 mid-remediation, nginx config vs app crash-loop | minority does not remediate, does not commit, rows frozen |
+| `partition_3v2_flip` | split inverted so the **leader** is trapped with one follower | quorum island re-elects; trapped leader loses its lease and executes nothing |
+| `packet_loss` / `packet_loss_saturated` | `tc netem delay 50ms 10ms loss 10%` (and 60 ms / 5% with widened timers) | remediation still completes exactly once under loss |
+| `leader_kill` | kill the leader mid-plan, then its successor | no duplicate restart, safe escalation, measured failover latency per kill |
+| `heal_convergence` | 3 partition flips + a crash, restart from WAL | identical state-machine hash on every survivor |
+| `recovery_benchmark` | reopen 1000-command WAL with/without checkpoint | snapshot vs full-WAL recovery speedup |
+
+**Measured (regenerate with `make chaos-run`; numbers in
+[`docs/chaos-report.md`](docs/chaos-report.md)):**
+
+* leader failover **≈ 0.19 s** per kill (median, two kills; min ≈ 0.17 s),
+  with **one** restart across both kills (no duplicate remediation);
+* snapshot recovery **≈ 25–35× faster** (≈ 39 ms → ≈ 1.1 ms) with a **≈ 105×**
+  smaller WAL after checkpointing the same 1000-command workload;
+* **56/56** invariant checks across 9 scenarios, including `zero_split_brain`
+  (no execution outside a live leadership epoch, none inside an overlap window).
+  A leader killed with a plan half-applied escalates to `NEEDS_HUMAN` and is
+  never retried blindly (`mid_plan_kill_escalates_safely`);
+
+How it works and why each invariant is honest:
+[`docs/chaos-notes.md`](docs/chaos-notes.md). The in-process backend runs real
+`RaftStore` replicas (real WALs, real orchestrator, real fencing) over a
+scriptable network; `--mode docker` repeats the drill on the real Compose stack,
+with `chaos/netem.sh` applying qdiscs from a privileged helper in the target's
+network namespace.
+
+---
+
 ## Getting Started
 
 **IMPORTANT:**
@@ -363,3 +407,4 @@ This system is an experimental proof-of-concept. The following constraints apply
 - **Predefined Rule Scope**: Only handles explicitly hardcoded failure signatures. It does not use LLMs or dynamic heuristics to explore unknown anomalies.
 - **Docker Dependency**: Tightly coupled to the Docker API syntax. It does not support Kubernetes or containerd natively.
 - **Transient Error Resilience**: While the loop skips temporarily faulty containers, prolonged unavailability of the `docker-socket-proxy` will halt observation entirely.
+- **Chaos harness scope**: the in-process backend replaces Docker with a deterministic fake sandbox (the observer/executor/fencing/consensus code is real), and `--mode docker` requires Docker plus a privileged helper for `tc netem`. Raft timers are tuned for a local network; the cross-region profile in the report shows the tuning change this implies.

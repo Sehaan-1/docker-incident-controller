@@ -18,6 +18,27 @@ jobs:
       - run: ruff check .
       - run: pytest tests/unit
 
+  chaos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: pip install -e ".[dev]"
+      # Full in-process matrix: partitions (3v2 + inverted), packet loss,
+      # concurrent leader kills, heal convergence and the recovery benchmark.
+      - run: python chaos/run_suite.py --mode in-process --fail-on-invariant
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chaos-report
+          path: |
+            docs/chaos-report.md
+            docs/chaos-measurements.json
+          if-no-files-found: error
+
   integration:
     runs-on: ubuntu-latest
     steps:
