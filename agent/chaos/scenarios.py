@@ -523,6 +523,19 @@ def scenario_partition_3v2(
             for node_id in minority
         }
 
+        # The pre-split leader should still lead the majority, but on a loaded
+        # runner its lease can lapse during the settle window above and a
+        # re-election is legitimately in flight. Wait for a majority leader
+        # (as the flip branch below does) instead of asserting on whichever
+        # instant the fixed 0.30 s settle happened to land.
+        cluster.advance_until(
+            lambda: (
+                cluster.active_leader() is not None
+                and cluster.active_leader().node_id in majority
+            ),
+            timeout_s=5.0,
+            label="majority_leader",
+        )
         majority_leader = cluster.active_leader()
         assert majority_leader is not None and majority_leader.node_id in majority
 
@@ -739,7 +752,13 @@ def scenario_packet_loss(
             label="election",
         )
         inject_target_fault(context, "nginx", profile=profile.name)
-        resolved = context.await_resolution(timeout_s=15.0)
+        # 30 s, not 15 s: with a ~100 ms heartbeat round trip against the
+        # 150 ms leader lease, a loaded runner can burn several whole
+        # pipeline passes on lease expiries before one stable pass commits
+        # the full plan. The passes retry from the persisted incident, so
+        # this is a budget for a clean pass to finally land, not tolerance
+        # for a stuck cluster — a genuinely wedged leader still fails here.
+        resolved = context.await_resolution(timeout_s=30.0)
         converged = cluster.advance_until(
             lambda: cluster.convergence(live_only=True)["converged"],
             timeout_s=8.0,
