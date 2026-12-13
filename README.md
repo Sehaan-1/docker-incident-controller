@@ -1,26 +1,51 @@
 <div align="center">
   <img src="https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker">
-  <img src="https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI">
+  <img src="https://img.shields.io/badge/gRPC-244c5a?style=for-the-badge&logo=grpc&logoColor=white" alt="gRPC">
   <img src="https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite">
 </div>
 
 <h1 align="center">Docker Incident Controller</h1>
 
 <p align="center">
-  <strong>A proof-of-concept Python agent that monitors local Docker containers and automatically executes hardcoded remediation rules.</strong>
+  <strong>A self-healing agent for local Docker containers — with a Raft-replicated control plane,<br>
+  fencing tokens that stop zombie leaders, and a chaos suite that proves it under partitions and kills.</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/Build-Passing-brightgreen.svg" alt="Build Status">
+  <a href="https://github.com/Sehaan-1/docker-incident-controller/actions/workflows/ci.yml"><img src="https://github.com/Sehaan-1/docker-incident-controller/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Tests-244%20unit-yellow.svg" alt="244 unit tests">
   <img src="https://img.shields.io/badge/Status-Experimental-yellow.svg" alt="Status">
+</p>
+
+<p align="center">
+  <a href="#getting-started">Quickstart</a> ·
+  <a href="#replicated-consensus-raft">Raft consensus</a> ·
+  <a href="#chaos-testing-suite-agentchaos-chaos">Chaos suite</a> ·
+  <a href="#project-structure">Project structure</a> ·
+  <a href="#development--testing">Development</a>
 </p>
 
 ---
 
 ## What It Is
 
-The Docker Incident Controller is an experimental script designed to demonstrate how a local Python worker can observe Docker containers through a proxy and attempt to fix predefined issues. It polls the container state, matches anomalies to a small set of known failure signatures (e.g., an Nginx configuration syntax error), and runs basic remediation plans such as replacing the config and restarting the container.
+The Docker Incident Controller is an experimental Python agent that observes Docker containers through a least-privilege socket proxy, matches anomalies to a small set of known failure signatures (an Nginx configuration error, an app crash-loop), and runs predefined remediation plans such as restoring the known-good config and restarting the container.
+
+It runs in three modes:
+
+| Mode | How | Guarantees |
+| :--- | :--- | :--- |
+| **Standalone** | `docker compose up` (default) | Single worker polls, persists incidents to SQLite, remediates. |
+| **Raft cluster** | `-f docker-compose.raft.yml` overlay | 3–5 replicas elect one leader; only the leader remediates, every action carries a fencing token, reads are quorum-checked. |
+| **Chaos drills** | `make chaos-run` / `make chaos-docker` | A scriptable fault harness drives partitions, packet loss and leader kills against a 5-node cluster and asserts safety invariants. |
+
+```bash
+docker compose up --build          # standalone demo: broken nginx → detected → fixed → restarted
+make demo                          # same, scripted end-to-end (also the CI smoke job)
+```
 
 ```mermaid
 graph TD
@@ -302,20 +327,28 @@ The deployment relies on Docker Compose and an isolated Python virtual environme
 <summary><strong>Required Environment Variables</strong></summary>
 
 ```env
-# Configures the agent to communicate with the proxy instead of a local socket
-DOCKER_HOST=tcp://socket-proxy:2375
-# The frequency of the observation loop
-POLL_INTERVAL_SECONDS=5
-# Output format for standard logging
-LOG_FORMAT=json
-# Maximum automated remediation attempts before escalating
-MAX_RETRIES=3
+# Agent → docker-socket-proxy (Compose sets this; bare metal may omit it
+# and fall back to DOCKER_SOCKET_PATH=/var/run/docker.sock)
+DOCKER_HOST=tcp://docker-socket-proxy:2375
+DOCKER_SOCKET_PATH=/var/run/docker.sock
+# Where incidents/observations/actions are persisted (SQLite)
+INCIDENT_DB_PATH=.data/incidents.sqlite3
+# Observation loop period, seconds (default 2)
+AGENT_POLL_INTERVAL_S=2
+# Health probe the observer checks (default http://nginx/health)
+HEALTH_URL=http://nginx/health
+# Read-only API bind (agent.core.service only; defaults 0.0.0.0:8000)
+API_HOST=0.0.0.0
+API_PORT=8000
 
 # Optional: join a Raft cluster (all three must be set per replica)
 RAFT_NODE_ID=agent-1
 RAFT_PEERS=agent-2=agent-2:19001,agent-3=agent-3:19001
 RAFT_BIND_ADDRESS=0.0.0.0:19001
 ```
+
+See [`.env.example`](.env.example) for the minimal bare-metal set and the
+Raft table above for the full `RAFT_*` variables.
 </details>
 
 ### 1. Installation
@@ -339,13 +372,20 @@ docker compose up --build
 
 #### Exposed Endpoints
 
+The API is read-only (`agent/api/main.py`). In Raft mode every data endpoint
+below requires a quorum read and returns **503** on followers/isolated leaders
+(retry another replica); `/cluster/status` stays available everywhere.
+
 | Service | URL | Description |
 | :--- | :--- | :--- |
-| **Agent API** | `http://localhost:8000` | Root API access exposing agent metadata. |
-| **Metrics** | `http://localhost:8000/metrics` | Prometheus metrics for health tracking. |
-| **Incidents** | `http://localhost:8000/incidents` | Read-only access to query incident data. |
-| **Cluster status** | `http://localhost:8000/cluster/status` | Local Raft state, leader identity, quorum view, and replication lag; available on followers. |
-| **Observations** | `http://localhost:8000/observations?limit=100` | Raw container states and health-check outputs. |
+| **Health** | `http://localhost:8000/healthz` | Process liveness only — *not* a leadership check. |
+| **Metrics** | `http://localhost:8000/metrics` | Prometheus metrics (incidents + `raft_*`). |
+| **Incidents** | `http://localhost:8000/incidents?status=RESOLVED` | List incidents, optionally filtered by status. |
+| **Incident detail** | `http://localhost:8000/incidents/{incident_id}` | One incident record (404 if unknown). |
+| **Actions** | `http://localhost:8000/actions?incident_id=…` | Remediation actions taken, incl. fencing token in Raft mode. |
+| **Observations** | `http://localhost:8000/observations?limit=100` | Raw container states and health-check outputs (limit 1–500). |
+| **Cluster status** | `http://localhost:8000/cluster/status` | Local Raft state, leader identity, quorum view, replication lag; available on followers. |
+| **OpenAPI docs** | `http://localhost:8000/docs` | Interactive FastAPI schema. |
 | **App Health** | `http://localhost:8080/health` | The health endpoint of the target application. |
 
 ### 3. Fault Injection Demo
@@ -408,3 +448,59 @@ This system is an experimental proof-of-concept. The following constraints apply
 - **Docker Dependency**: Tightly coupled to the Docker API syntax. It does not support Kubernetes or containerd natively.
 - **Transient Error Resilience**: While the loop skips temporarily faulty containers, prolonged unavailability of the `docker-socket-proxy` will halt observation entirely.
 - **Chaos harness scope**: the in-process backend replaces Docker with a deterministic fake sandbox (the observer/executor/fencing/consensus code is real), and `--mode docker` requires Docker plus a privileged helper for `tc netem`. Raft timers are tuned for a local network; the cross-region profile in the report shows the tuning change this implies.
+
+---
+
+## Project Structure
+
+```
+agent/
+  api/          Read-only FastAPI service (incidents, actions, observations, /cluster/status, /metrics)
+  core/         worker + combined service entrypoints, logging, Prometheus metrics
+  observer/     Docker socket client + health probe → ObservationsBundle
+  detector/     Failure-signature rules (NGINX_CONFIG_ERROR, APP_CRASH_LOOP)
+  planner/      PlannerRegistry + strategies (nginx, app_crash, retry_aware)
+  pipeline/     RemediationOrchestrator: Observe → Detect → Persist → Plan → Execute
+  executor/     Plan runner, gated on Raft leadership / fencing tokens
+  tools/        Allowlisted remediation tools (config restore, restart) with path guards
+  storage/      SQLiteStore (standalone) and RaftStore (replicated projection)
+  models/       Incident/action/observation records + IncidentStateMachine
+  raft/         Raft node, WAL + snapshots, gRPC transport, fencing, ReadIndex runtime
+  chaos/        Fault harness: network, sandbox, scenarios, consistency checks, runner backend
+chaos/          Runner CLI + shell helpers (partition / netem / reset) for the live stack
+proto/          raft.proto — RequestVote / AppendEntries / InstallSnapshot (stubs checked in)
+services/       Sandbox targets: app (crash-loop demo) and nginx (config-error demo)
+fault_injection/ Manual breakers: break_nginx_config.*, enable_app_crash.*
+tests/
+  unit/         244 tests — pipeline, API, Raft protocol/cluster/fencing/durability, chaos harness
+  integration/  Live-Docker self-heal and boundary-guard tests
+docs/           chaos-report.md (measured results) · chaos-notes.md (invariant rationale)
+docker-compose.yml        Standalone stack (agent + app + nginx + socket proxy)
+docker-compose.raft.yml   3-replica Raft overlay        docker-compose.ha.yml  5-node HA overlay
+Makefile                  test / raft-test / chaos-* / demo / lint targets
+```
+
+## Development & Testing
+
+Requires Python 3.11+ (`pip install -e ".[dev]"` pulls in the Raft/`grpcio`
+deps and `grpcio-tools` for `make proto`).
+
+```bash
+make lint        # ruff check .            (line-length 100, target py311)
+make test        # pytest tests/unit       (244 tests; also `make unit`)
+make raft-test   # Raft protocol, cluster, fencing, gRPC, durability, pipeline e2e
+make chaos-test  # fast chaos gate: harness units + 4 live scenarios
+make chaos-run   # full in-process suite → docs/chaos-report.md + measurements JSON
+make chaos-docker# same scenarios against the live 5-replica Compose stack
+make integration # pytest tests/integration (needs Docker)
+make demo        # scripted end-to-end: break nginx, watch it self-heal
+make proto       # regenerate agent/raft/raft_pb2*.py from proto/raft.proto
+```
+
+CI (`.github/workflows/ci.yml`, Python 3.12) runs four jobs on every push/PR:
+**unit** (ruff + `pytest tests/unit`), **chaos** (full in-process suite,
+report uploaded as an artifact), **integration**, and **smoke** (`make demo`).
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
